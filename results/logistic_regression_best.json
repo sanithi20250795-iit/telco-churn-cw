@@ -1,0 +1,8 @@
+{
+  "best_params": {
+    "clf__C": 0.1,
+    "clf__penalty": "l1"
+  },
+  "threshold": 0.2857460077851049,
+  "best_cv_roc_auc": 0.845913415810189
+}

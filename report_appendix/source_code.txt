@@ -1,0 +1,2025 @@
+==============================================================================
+FILE: churn_utils.py
+==============================================================================
+"""Shared helpers for the CM2604 Telco churn project.
+
+Everything that is *fitted from data* (imputer, scaler, encoder, classifier, threshold)
+is created here as part of an sklearn Pipeline, so it is always fitted on training rows only.
+"""
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.metrics import (accuracy_score, average_precision_score, f1_score, precision_score,
+                             recall_score, roc_auc_score, precision_recall_curve)
+
+SEED = 42
+TARGET = "Churn"
+SENSITIVE = ["gender"]                     # kept in the data for the fairness audit, never a model input
+ADDONS = ["OnlineSecurity", "OnlineBackup", "DeviceProtection", "TechSupport", "StreamingTV", "StreamingMovies"]
+ENGINEERED_NUM = ["num_services", "avg_monthly_spend", "charge_diff"]
+ENGINEERED_CAT = ["tenure_group", "auto_pay", "has_family"]
+ENGINEERED = ENGINEERED_NUM + ENGINEERED_CAT
+BASE_NUM = ["tenure", "MonthlyCharges", "TotalCharges"]
+
+
+def get_paths():
+    """Project folders; works when Jupyter is started in /notebooks or in the project root."""
+    root = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+    paths = {"ROOT": root, "DATA": root / "data", "RESULTS": root / "results", "MODELS": root / "models"}
+    for key in ("DATA", "RESULTS", "MODELS"):
+        paths[key].mkdir(exist_ok=True)
+    return paths
+
+
+def cv_splitter():
+    return StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+
+
+def load_split(data_dir):
+    """Readable (un-scaled, un-encoded) train / test frames written by notebook 04."""
+    return pd.read_csv(Path(data_dir) / "train.csv"), pd.read_csv(Path(data_dir) / "test.csv")
+
+
+def feature_lists(df, use_engineered=True, drop=()):
+    """Numeric / categorical model-input columns. `gender` and the target are never included."""
+    banned = set(SENSITIVE) | {TARGET} | set(drop)
+    if not use_engineered:
+        banned |= set(ENGINEERED)
+    num = [c for c in BASE_NUM + ENGINEERED_NUM if c in df.columns and c not in banned]
+    cat = [c for c in df.columns if c not in num and c not in banned]
+    return num, cat
+
+
+def make_preprocessor(num_cols, cat_cols, scale=True):
+    """Median imputation (+ standardisation) for numbers, one-hot encoding for categories.
+    NOT fitted here: it is fitted inside a Pipeline, on the training part of each fold only."""
+    num_steps = [("imp", SimpleImputer(strategy="median"))] + ([("sc", StandardScaler())] if scale else [])
+    return ColumnTransformer([
+        ("num", Pipeline(num_steps), num_cols),
+        ("cat", OneHotEncoder(drop="if_binary", handle_unknown="ignore"), cat_cols)])
+
+
+def make_pipeline(clf, num_cols, cat_cols, scale=True):
+    return Pipeline([("prep", make_preprocessor(num_cols, cat_cols, scale)), ("clf", clf)])
+
+
+SCORING = {"accuracy": "accuracy", "precision": "precision", "recall": "recall", "f1": "f1", "roc_auc": "roc_auc",
+           "pr_auc": "average_precision"}
+METRIC_LABELS = {"accuracy": "Accuracy", "precision": "Precision", "recall": "Recall", "f1": "F1",
+                 "roc_auc": "ROC-AUC", "pr_auc": "PR-AUC"}
+
+
+def metric_dict(y_true, score, threshold=0.5):
+    """All metrics for probabilities `score` at a decision threshold."""
+    pred = (np.asarray(score) >= threshold).astype(int)
+    return {"accuracy": accuracy_score(y_true, pred), "precision": precision_score(y_true, pred, zero_division=0),
+            "recall": recall_score(y_true, pred), "f1": f1_score(y_true, pred),
+            "roc_auc": roc_auc_score(y_true, score), "pr_auc": average_precision_score(y_true, score)}
+
+
+def best_f1_threshold(y_true, score):
+    """Threshold that maximises F1. Call it ONLY with out-of-fold training predictions, never with test data."""
+    p, r, t = precision_recall_curve(y_true, score)
+    f1 = 2 * p[:-1] * r[:-1] / np.clip(p[:-1] + r[:-1], 1e-12, None)
+    return float(t[np.nanargmax(f1)])
+
+
+def bootstrap_ci(y_true, score, fn, n=1000, seed=SEED, alpha=0.05):
+    """Percentile bootstrap CI of fn(y_true, score) over test rows."""
+    rng = np.random.RandomState(seed)
+    y_true, score = np.asarray(y_true), np.asarray(score)
+    vals = []
+    for _ in range(n):
+        i = rng.randint(0, len(y_true), len(y_true))
+        if y_true[i].min() == y_true[i].max():
+            continue
+        vals.append(fn(y_true[i], score[i]))
+    return np.percentile(vals, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+
+
+def cv_means(res, prefix="test_"):
+    """Mean of every metric from sklearn.model_selection.cross_validate(...)."""
+    return {k: float(np.mean(res[f"{prefix}{k}"])) for k in SCORING}
+
+
+==============================================================================
+FILE: run_all.sh
+==============================================================================
+#!/usr/bin/env bash
+# Re-runs the whole project in order (about 10 minutes on one CPU core).
+set -e
+cd "$(dirname "$0")/notebooks"
+for nb in 01_eda 02_data_cleaning 03_feature_engineering 04_split_preprocessing_leakage \
+          05_model_knn 06_model_logistic_regression 07_model_random_forest \
+          08_model_comparison 09_ablation_experiments 10_fairness_audit; do
+  echo "Running $nb ..."
+  jupyter nbconvert --to notebook --execute --inplace "$nb.ipynb"
+done
+
+
+==============================================================================
+FILE: notebooks/01_eda.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 01 – Exploratory Data Analysis (raw data, before cleaning)
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Purpose:** explore the **raw** dataset *before* any cleaning, so that every data-quality problem is discovered here and then fixed deliberately in Notebook 02.
+# This notebook **does not modify or save data** – anything converted for plotting is done on a throw-away copy.
+# 
+# **Contents**
+# 1. Load the raw data
+# 2. Structure and data-quality checks
+# 3. Class distribution (target)
+# 4. Categorical features – distributions, churn rate for **every** feature, and which are most strongly related to churn
+# 5. Numeric features – distributions, boxplots, outliers
+# 6. Correlation
+# 7. Feature interactions
+# 8. Summary of findings → actions for cleaning
+
+# ## 1. Load the raw data
+
+# In[1]:
+
+import json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+SEED = 42
+
+# Project folders (works whether you start Jupyter in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+DATA, RESULTS = ROOT / "data", ROOT / "results"
+for d in (DATA, RESULTS):
+    d.mkdir(exist_ok=True)
+
+import os
+
+FILE = DATA / "Telco-Customer-Churn.csv"
+URL = "https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/master/data/Telco-Customer-Churn.csv"
+if not FILE.exists():
+    try:
+        pd.read_csv(URL).to_csv(FILE, index=False)
+    except Exception as e:
+        raise SystemExit(f"Download failed ({e}). Put Telco-Customer-Churn.csv in the data/ folder and re-run.")
+
+df = pd.read_csv(FILE)          # raw, untouched
+print("Shape:", df.shape)
+df.head()
+
+# ## 2. Structure and data-quality checks
+# Looking only – nothing is changed here.
+
+# In[2]:
+
+df.info()
+
+# In[3]:
+
+print("Missing values (NaN) per column:")
+print(df.isna().sum()[lambda s: s > 0] if df.isna().sum().sum() else "None – but NaN is not the only way data can be missing, see below.")
+
+# Blank / whitespace-only strings hide as 'valid' text values
+blank = {c: int(df[c].astype(str).str.strip().eq("").sum()) for c in df.columns}
+print("\nBlank-string cells per column:", {k: v for k, v in blank.items() if v})
+
+print("\ncustomerID unique:", df["customerID"].is_unique)
+print("Duplicate rows (ignoring ID):", df.drop(columns="customerID").duplicated().sum())
+print("\nData types:"); print(df.dtypes.value_counts())
+
+# In[4]:
+
+# TotalCharges is text – find out why
+bad = df[df["TotalCharges"].astype(str).str.strip() == ""]
+print("Rows where TotalCharges is blank:", len(bad))
+print("Their tenure values:", bad["tenure"].unique(), "| their Churn values:", bad["Churn"].unique())
+
+# In[5]:
+
+# Unique values of every categorical column (check for inconsistent labels)
+cat_overview = [c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c]) and c not in ["customerID", "TotalCharges"]]
+for c in cat_overview:
+    print(f"{c:18s}", df[c].unique().tolist())
+print("\nSeniorCitizen (numeric 0/1 but really a category):", df["SeniorCitizen"].unique().tolist())
+
+# In[6]:
+
+# Working copy used ONLY for plotting (raw df stays untouched)
+eda = df.copy()
+eda["TotalCharges"] = pd.to_numeric(eda["TotalCharges"], errors="coerce")   # blanks -> NaN
+eda["Churn_flag"] = (eda["Churn"] == "Yes").astype(int)                      # 1 = churned
+eda["SeniorCitizen"] = eda["SeniorCitizen"].map({0: "No", 1: "Yes"})
+num_cols = ["tenure", "MonthlyCharges", "TotalCharges"]
+eda[num_cols].describe().round(2)
+
+# **Data-quality findings:** `TotalCharges` is stored as text because 11 rows contain a blank string; all of them have `tenure = 0` (brand-new customers not yet billed), so the blank means “nothing billed yet” rather than random missingness. `customerID` is unique (pure identifier) and `SeniorCitizen` is a 0/1 number that is really a Yes/No category. No other missing values were found.
+
+# ## 3. Class distribution (target)
+
+# In[7]:
+
+print(eda["Churn_flag"].value_counts(normalize=True).round(4))
+fig, ax = plt.subplots(figsize=(4.5, 3.5))
+sns.countplot(x="Churn_flag", data=eda, ax=ax, hue="Churn_flag", palette=["#4C72B0", "#C44E52"], legend=False)
+ax.set_xticks([0, 1]); ax.set_xticklabels(["Retained", "Churned"]); ax.set_xlabel(""); ax.set_title("Class distribution")
+for p in ax.patches:
+    ax.annotate(int(p.get_height()), (p.get_x() + p.get_width()/2, p.get_height()), ha="center", va="bottom")
+plt.tight_layout(); plt.show()
+
+# **Insight:** only 26.5% of customers churned. A model predicting “no churn” for everyone would score 73.5% accuracy, so accuracy alone is misleading – F1, recall and ROC-AUC are used later.
+
+# ## 4. Categorical features (all 16)
+
+# ### 4.1 How the values are distributed
+
+# In[8]:
+
+cat_features = [c for c in eda.columns if c not in num_cols + ["customerID", "Churn", "Churn_flag"]]
+print(len(cat_features), "categorical features:", cat_features)
+
+fig, axes = plt.subplots(4, 4, figsize=(17, 13))
+for ax, c in zip(axes.ravel(), cat_features):
+    vc = eda[c].value_counts(normalize=True) * 100
+    sns.barplot(x=vc.values, y=vc.index, ax=ax, hue=vc.index, palette="Blues_r", legend=False)
+    ax.set_title(c); ax.set_xlabel("% of customers"); ax.set_ylabel("")
+plt.suptitle("Distribution of every categorical feature", y=1.01, fontsize=14)
+plt.tight_layout(); plt.show()
+
+# **Insight:** the customer base is mostly month-to-month (55%), fibre-optic (44%) and pays most often by electronic check (34%); 90% have phone service and only 16% are senior citizens. Gender is balanced (50.5% / 49.5%). The six internet add-on columns (`OnlineSecurity` … `StreamingMovies`) all share the same “No internet service” group (21.7% of customers), so they overlap with `InternetService`.
+
+# ### 4.2 Churn rate by every categorical feature
+# The dashed line is the overall churn rate (26.5%); bars to the right of it are higher-risk groups.
+
+# In[9]:
+
+overall = eda["Churn_flag"].mean() * 100
+fig, axes = plt.subplots(4, 4, figsize=(17, 13))
+for ax, c in zip(axes.ravel(), cat_features):
+    r = eda.groupby(c)["Churn_flag"].mean().sort_values(ascending=False) * 100
+    sns.barplot(x=r.values, y=r.index, ax=ax, hue=r.index, palette="Reds_r", legend=False)
+    ax.axvline(overall, color="k", ls="--", lw=1)
+    ax.set_title(c); ax.set_xlabel("Churn rate (%)"); ax.set_ylabel("")
+plt.suptitle("Churn rate by every categorical feature (dashed = overall 26.5%)", y=1.01, fontsize=14)
+plt.tight_layout(); plt.show()
+
+# In[10]:
+
+rates = {c: (eda.groupby(c)["Churn_flag"].mean() * 100).round(1).to_dict() for c in cat_features}
+for c, r in rates.items():
+    print(f"{c:18s}", r)
+
+# **Insight:** beyond contract, internet and payment type, churn is clearly higher for customers **without** a partner (33.0% vs 19.7%) or dependents (31.3% vs 15.5%), with paperless billing (33.6% vs 16.3%), and without online security (41.8% vs 14.6%), online backup (39.9% vs 21.5%), device protection (39.1% vs 22.5%) or tech support (41.6% vs 15.2%). Customers with no internet service churn least (7.4%). Streaming TV/Movies make only a small difference (about 30% with vs 33–34% without), and `PhoneService`, `MultipleLines` and `gender` all sit close to the overall rate.
+
+# ### 4.3 Which categorical features matter most?
+# Chi-square test of independence with **Cramér's V** as the effect size (0 = no relationship, 1 = perfect). The p-value says whether a relationship is real; V says how strong it is.
+
+# In[11]:
+
+from scipy.stats import chi2_contingency
+
+rows = []
+for c in cat_features:
+    ct = pd.crosstab(eda[c], eda["Churn_flag"])
+    chi2, p, _, _ = chi2_contingency(ct, correction=False)
+    v = np.sqrt(chi2 / (ct.values.sum() * (min(ct.shape) - 1)))
+    r = eda.groupby(c)["Churn_flag"].mean() * 100
+    rows.append({"Feature": c, "Cramér's V": v, "p-value": p, "Churn-rate spread (pts)": r.max() - r.min()})
+assoc = pd.DataFrame(rows).sort_values("Cramér's V", ascending=False).reset_index(drop=True)
+
+fig, ax = plt.subplots(figsize=(7, 5))
+sns.barplot(data=assoc, x="Cramér's V", y="Feature", ax=ax, hue="Feature", palette="viridis", legend=False)
+ax.set_title("Strength of association with churn"); plt.tight_layout(); plt.show()
+assoc.round(4)
+
+# **Insight:** `Contract` is the strongest single predictor (V ≈ 0.41), followed by `OnlineSecurity`, `TechSupport`, `InternetService` (V ≈ 0.32–0.35) and `PaymentMethod` (0.30). `gender` (V ≈ 0.009, p = 0.47) and `PhoneService` (V ≈ 0.012, p = 0.32) show no statistically significant relationship with churn, and `MultipleLines` is significant but negligible (V ≈ 0.04). Each feature is tested on its own here, so overlap between features (e.g. the add-ons and `InternetService`) is not accounted for.
+
+# ## 5. Numeric features
+
+# ### 5.1 Distributions by churn
+
+# In[12]:
+
+fig, axes = plt.subplots(1, 3, figsize=(13, 3.6))
+for ax, c in zip(axes, num_cols):
+    sns.histplot(data=eda, x=c, hue="Churn", bins=30, kde=True, ax=ax, stat="density",
+                 common_norm=False, palette={"No": "#4C72B0", "Yes": "#C44E52"})
+    ax.set_title(f"{c} by churn")
+plt.tight_layout(); plt.show()
+print("Median tenure by churn:", eda.groupby("Churn")["tenure"].median().to_dict())
+print("Median monthly charge by churn:", eda.groupby("Churn")["MonthlyCharges"].median().round(2).to_dict())
+print("Median total charge by churn:", eda.groupby("Churn")["TotalCharges"].median().round(2).to_dict())
+
+# **Insight:** churners have a median tenure of 10 months (vs 38) and pay more per month (≈79.65 vs 64.43). Their median `TotalCharges` is much lower (703.55 vs 1683.60) – not because they spend less, but because total charges is roughly tenure × monthly charge and churners have been customers for less time. Risk is concentrated early in the customer lifetime.
+
+# ### 5.2 Boxplots and outliers
+
+# In[13]:
+
+fig, axes = plt.subplots(1, 3, figsize=(13, 3.8))
+for ax, c in zip(axes, num_cols):
+    sns.boxplot(data=eda, x="Churn", y=c, ax=ax, hue="Churn", palette={"No": "#4C72B0", "Yes": "#C44E52"}, legend=False)
+    ax.set_title(f"{c} by churn")
+plt.tight_layout(); plt.show()
+
+for c in num_cols:
+    q1, q3 = eda[c].quantile([0.25, 0.75]); iqr = q3 - q1
+    n_out = ((eda[c] < q1 - 1.5 * iqr) | (eda[c] > q3 + 1.5 * iqr)).sum()
+    print(f"{c:15s} IQR-outliers: {n_out:4d} | skew: {eda[c].skew():.2f}")
+
+# **Insight:** no numeric column has IQR-based outliers, so no outlier removal or capping is needed. `TotalCharges` is moderately right-skewed (skew ≈ 0.96) – standardisation is enough, no transformation required.
+
+# ### 5.3 Why do fibre-optic customers pay more? (`MonthlyCharges` by `InternetService`)
+
+# In[14]:
+
+fig, ax = plt.subplots(figsize=(6, 3.8))
+sns.boxplot(data=eda, x="InternetService", y="MonthlyCharges", ax=ax, hue="InternetService", palette="Set2", legend=False)
+ax.set_title("Monthly charges by internet service"); plt.tight_layout(); plt.show()
+print(eda.groupby("InternetService")["MonthlyCharges"].median().round(2).to_dict())
+
+# **Insight:** fibre-optic customers pay a median of 91.68 per month vs 56.15 for DSL, so the higher monthly charges of churners partly reflect the fibre-optic group. The data cannot say *why* fibre customers leave (price, service quality, competition), only that they do.
+
+# ## 6. Correlation
+
+# In[15]:
+
+fig, ax = plt.subplots(figsize=(5, 4))
+sns.heatmap(eda[num_cols + ["Churn_flag"]].corr(), annot=True, fmt=".2f", cmap="coolwarm", ax=ax)
+ax.set_title("Correlation (numeric features & churn)"); plt.tight_layout(); plt.show()
+
+# **Insight:** tenure is negatively correlated with churn (r = −0.35); `TotalCharges` is strongly correlated with tenure (r ≈ 0.83), so multicollinearity can distort Logistic Regression coefficients.
+
+# ## 7. Feature interactions
+
+# In[16]:
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.8))
+pv = eda.pivot_table(index="Contract", columns="InternetService", values="Churn_flag", aggfunc="mean") * 100
+sns.heatmap(pv, annot=True, fmt=".1f", cmap="Reds", ax=axes[0]); axes[0].set_title("Churn rate (%): Contract × InternetService")
+cnt = eda.pivot_table(index="Contract", columns="InternetService", values="Churn_flag", aggfunc="size")
+sns.heatmap(cnt, annot=True, fmt="d", cmap="Blues", ax=axes[1]); axes[1].set_title("Number of customers")
+plt.tight_layout(); plt.show()
+
+# **Insight:** the contract effect holds inside every internet group (fibre: 54.6% month-to-month vs 7.2% two-year; DSL: 32.2% vs 1.9%). The highest-risk segment is **fibre-optic + month-to-month** (54.6% churn, 2,128 customers – about 30% of the base); the lowest is two-year with no internet (0.8%). Contract and internet service work together, which tree-based models can capture directly while Logistic Regression cannot without interaction terms.
+
+# ## 8. Summary of findings → actions for Notebook 02 (cleaning)
+# 
+# | Finding from EDA | Action in cleaning / later notebooks |
+# |---|---|
+# | `TotalCharges` is text; 11 blanks, all with `tenure = 0` | Convert to numeric; blanks mean “not billed yet” → set to 0 |
+# | `customerID` is a unique identifier | Drop (no predictive value, identifies individuals) |
+# | `Churn` is Yes/No text | Encode as 1/0 |
+# | `SeniorCitizen` is 0/1 but categorical | Convert to Yes/No |
+# | Duplicate rows (ignoring ID) exist | Inspect; keep (different customers can share a profile) |
+# | 26.5% churn (imbalanced) | Stratified split, decision-threshold tuning (class weights are tested as an ablation), judge by F1/recall/ROC-AUC |
+# | Gender has no effect on churn | Keep out of model features; use for fairness audit only |
+# | `tenure` / `TotalCharges` strongly correlated | Engineer ratio features (Notebook 03); read LR coefficients with care |
+# | `gender`, `PhoneService`, `MultipleLines` have almost no relationship with churn (Cramér's V < 0.05) | `gender` excluded from models (also for fairness); the other two are kept – the models can down-weight them (e.g. L1 penalty) |
+# | Add-on services all share a “No internet service” group; contract × internet interact | Engineer `num_services` (Notebook 03); use tree models alongside linear ones |
+# | No outliers; `TotalCharges` moderately right-skewed | No outlier removal; standardise numeric features for KNN / Logistic Regression |
+
+
+==============================================================================
+FILE: notebooks/02_data_cleaning.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 02 – Data Cleaning
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Input:** `data/Telco-Customer-Churn.csv` (raw)  →  **Output:** `data/telco_clean.csv`
+# 
+# Every step below answers a problem found in Notebook 01.
+
+# In[1]:
+
+import json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+SEED = 42
+
+# Project folders (works whether you start Jupyter in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+DATA, RESULTS = ROOT / "data", ROOT / "results"
+for d in (DATA, RESULTS):
+    d.mkdir(exist_ok=True)
+
+# ## 1. Load raw data
+
+# In[2]:
+
+df = pd.read_csv(DATA / "Telco-Customer-Churn.csv")
+print("Raw shape:", df.shape)
+
+# ## 2. Fix `TotalCharges` (text → number)
+# Blanks belong to customers with `tenure = 0` who have not been billed yet, so the correct value is **0**, not a median guess.
+
+# In[3]:
+
+df["TotalCharges"] = pd.to_numeric(df["TotalCharges"].replace(" ", np.nan))
+mask = df["TotalCharges"].isna()
+print("Missing TotalCharges:", mask.sum(), "| tenure of those rows:", df.loc[mask, "tenure"].unique())
+assert (df.loc[mask, "tenure"] == 0).all()
+df.loc[mask, "TotalCharges"] = 0.0
+print("Missing after fix:", df["TotalCharges"].isna().sum())
+
+# ## 3. Duplicates and identifier
+
+# In[4]:
+
+assert df["customerID"].is_unique
+dups = df.drop(columns="customerID").duplicated().sum()
+print("Rows identical in every column except ID:", dups, "-> kept (distinct customers can share a profile)")
+df = df.drop(columns="customerID")      # identifier: no predictive value, identifies individuals
+
+# ## 4. Encode target and fix categorical typing
+
+# In[5]:
+
+df["Churn"] = (df["Churn"] == "Yes").astype(int)                  # 1 = churned
+df["SeniorCitizen"] = df["SeniorCitizen"].map({0: "No", 1: "Yes"})
+
+# ### Data-leakage check for this notebook
+# Every cleaning step here is a **fixed rule** that looks only at one row (convert text to a number, blank → 0 because `tenure = 0`, drop the ID, encode Yes/No). Nothing is *estimated from the data* (no mean, median, scaler or category list), so doing it on the full dataset **before** the train/test split cannot leak test information.
+# 
+# The only thing that *would* be learned from the data – the median used by the imputer, the scaler and the one-hot categories – is deliberately **not** done here. It lives inside a scikit-learn `Pipeline` (see `churn_utils.make_preprocessor`) and is fitted on training rows only (Notebook 04 explains and demonstrates this).
+
+# ## 5. Validation checks
+
+# In[6]:
+
+assert df.isna().sum().sum() == 0, "NaNs remain"
+assert set(df["Churn"].unique()) == {0, 1}
+assert df["TotalCharges"].dtype == float
+print("Clean shape:", df.shape)
+print("Churn rate: %.4f" % df["Churn"].mean())
+df.info()
+
+# In[7]:
+
+df.head()
+
+# ## 6. Save cleaned data
+# `gender` is kept in the file **only** for the fairness audit; it is never a model input (`feature_lists` in `churn_utils.py` excludes it).
+
+# In[8]:
+
+df.to_csv(DATA / "telco_clean.csv", index=False)
+print("Saved:", DATA / "telco_clean.csv")
+
+
+==============================================================================
+FILE: notebooks/03_feature_engineering.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 03 – Feature Engineering (before the split, no leakage)
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `data/telco_clean.csv`  
+# **Outputs:** `data/telco_features.csv`
+# 
+# **Contents**
+# 1. Feature definitions
+# 2. Create the features
+# 3. Leakage test: are the features really row-wise?
+# 4. Check the features against churn
+# 5. Save
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+
+# ## 1. Feature engineering
+# New features are built **only from the same row's own values** – no average, quantile or threshold is learned from the data. That is why they may be created before the train/test split without leaking information.
+# 
+# | New feature | Definition | Why |
+# |---|---|---|
+# | `tenure_group` | tenure binned into 0–12, 13–24, 25–48, 49–72 months (fixed edges) | churn risk is concentrated in the first year (EDA) |
+# | `num_services` | number of subscribed services (phone, internet, 6 add-ons) | engagement / lock-in |
+# | `avg_monthly_spend` | `TotalCharges / tenure` (= `MonthlyCharges` when tenure = 0) | spend history, less tied to tenure than `TotalCharges` |
+# | `charge_diff` | `MonthlyCharges − avg_monthly_spend` | positive = current bill higher than the historical average |
+# | `auto_pay` | payment method is automatic (bank transfer / credit card) | automatic payers are less likely to leave |
+# | `has_family` | has a partner or dependents | household stability |
+
+# In[2]:
+
+clean = pd.read_csv(DATA / "telco_clean.csv")
+print("Clean data:", clean.shape)
+
+def add_features(d):
+    """Row-wise feature engineering (no statistic is learned from other rows)."""
+    d = d.copy()
+    d["tenure_group"] = pd.cut(d["tenure"], bins=[-1, 12, 24, 48, 72],
+                               labels=["0-12", "13-24", "25-48", "49-72"]).astype(str)
+    d["num_services"] = ((d[ADDONS] == "Yes").sum(axis=1)
+                         + (d["PhoneService"] == "Yes").astype(int)
+                         + (d["InternetService"] != "No").astype(int))
+    d["avg_monthly_spend"] = np.where(d["tenure"] > 0, d["TotalCharges"] / d["tenure"].replace(0, np.nan), d["MonthlyCharges"])
+    d["charge_diff"] = d["MonthlyCharges"] - d["avg_monthly_spend"]
+    d["auto_pay"] = d["PaymentMethod"].str.contains("automatic", case=False).map({True: "Yes", False: "No"})
+    d["has_family"] = ((d["Partner"] == "Yes") | (d["Dependents"] == "Yes")).map({True: "Yes", False: "No"})
+    return d
+
+df = add_features(clean)
+print("Engineered:", ENGINEERED)
+print("Missing values in new features:", int(df[ENGINEERED].isna().sum().sum()))
+df[ENGINEERED].head()
+
+# ## 3. Leakage test: are the features really row-wise?
+# If a feature secretly used information from other rows (for example a global mean), computing it on a *small subset* would give different values than computing it on the *full* data. The check below proves they are identical – so the features cannot carry information from the future test rows into the training rows.
+
+# In[3]:
+
+subset = clean.sample(300, random_state=SEED).index
+alone = add_features(clean.loc[subset])                 # features computed on 300 rows only
+same_num = np.allclose(df.loc[subset, ENGINEERED_NUM], alone[ENGINEERED_NUM])
+same_cat = bool((df.loc[subset, ENGINEERED_CAT] == alone[ENGINEERED_CAT]).all().all())
+print("Numeric features identical:", same_num, "| categorical features identical:", same_cat)
+assert same_num and same_cat, "A feature depends on other rows -> would leak"
+assert TARGET not in ENGINEERED and not any(TARGET.lower() in c.lower() for c in ENGINEERED)
+print("No engineered feature uses the target column.")
+
+# ## 4. Check the new features against churn
+
+# In[4]:
+
+fig, axes = plt.subplots(1, 3, figsize=(13, 3.6))
+order = ["0-12", "13-24", "25-48", "49-72"]
+r = df.groupby("tenure_group")["Churn"].mean().reindex(order) * 100
+sns.barplot(x=r.index, y=r.values, ax=axes[0], hue=r.index, palette="Reds_r", legend=False); axes[0].set_title("Churn rate (%) by tenure_group")
+r = df.groupby("num_services")["Churn"].mean() * 100
+sns.barplot(x=r.index, y=r.values, ax=axes[1], hue=r.index, palette="Reds_r", legend=False); axes[1].set_title("Churn rate (%) by num_services")
+r = df.groupby(["auto_pay", "has_family"])["Churn"].mean().mul(100).unstack()
+sns.heatmap(r, annot=True, fmt=".1f", cmap="Reds", ax=axes[2]); axes[2].set_title("Churn rate (%): auto_pay × has_family")
+plt.tight_layout(); plt.show()
+print(df.groupby("tenure_group")["Churn"].agg(["mean", "size"]).reindex(order).round(3))
+print("Correlation of numeric features with churn:")
+print(df[BASE_NUM + ENGINEERED_NUM + ["Churn"]].corr()["Churn"].drop("Churn").round(3).sort_values())
+
+# **Insight:** the clearest engineered signal is `tenure_group` – churn falls steadily from 47.4% in the first year to 9.5% after four years. `num_services` is only weakly related to churn (r = −0.03). `avg_monthly_spend` is almost the same quantity as `MonthlyCharges` (both r = 0.19 with churn) and `charge_diff` is close to zero for most customers (r = 0.00), so these are re-expressions of existing columns rather than new information. Whether the engineered set helps the models is tested honestly in Notebook 09 (cross-validation, training data only).
+
+# ## 5. Save
+
+# In[5]:
+
+df.to_csv(DATA / "telco_features.csv", index=False)
+print("Saved:", DATA / "telco_features.csv", df.shape)
+
+
+==============================================================================
+FILE: notebooks/04_split_preprocessing_leakage.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 04 – Train/Test Split, Preprocessing and Data-Leakage Audit
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `data/telco_features.csv`  
+# **Outputs:** `data/train.csv`, `data/test.csv`
+# 
+# **Contents**
+# 1. Stratified split (first thing that touches the data)
+# 2. Preprocessing design (fitted on training rows only)
+# 3. What *is* data leakage? Leakage audit of the whole project
+# 4. Demonstration A – scaling before the split / before cross-validation
+# 5. Demonstration B – target leakage
+# 6. Duplicates across train and test
+# 7. Limitation that cannot be removed: time/survivorship
+# 8. Save
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+from sklearn.model_selection import train_test_split, cross_validate
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
+# ## 1. Stratified 80/20 split
+# `stratify=y` keeps the same churn rate in both parts. The split is done **before anything is learned from the data**; the test set is then locked away and used only once per model in Notebooks 05–07.
+
+# In[2]:
+
+df = pd.read_csv(DATA / "telco_features.csv")
+y = df[TARGET]
+train, test = train_test_split(df, test_size=0.2, stratify=y, random_state=SEED)
+train, test = train.reset_index(drop=True), test.reset_index(drop=True)
+print("Train:", train.shape, "| Test:", test.shape)
+print("Churn rate  train: %.3f  test: %.3f" % (train[TARGET].mean(), test[TARGET].mean()))
+train.to_csv(DATA / "train.csv", index=False)
+test.to_csv(DATA / "test.csv", index=False)
+
+# ## 2. Preprocessing design – fitted on training rows only
+# | Step | Applies to | Learned from the data? | Where it lives |
+# |---|---|---|---|
+# | Median imputation | numeric columns | yes (median) | inside the `Pipeline` |
+# | `StandardScaler` | numeric columns (KNN, Logistic Regression; Random Forest is scale-invariant) | yes (mean, std) | inside the `Pipeline` |
+# | One-hot encoding (`handle_unknown="ignore"`) | categorical columns | yes (category list) | inside the `Pipeline` |
+# | `gender`, `Churn` | – | – | `gender` is dropped from the inputs, `Churn` is the label |
+# 
+# Because these steps are **inside** the pipeline, `cross_validate` / `GridSearchCV` refit them on the 4 training folds only and apply them to the validation fold – exactly the `fit_transform` on train / `transform` on test rule from the labs, applied inside every fold.
+
+# In[3]:
+
+num_cols, cat_cols = feature_lists(train)
+print("Numeric (%d):" % len(num_cols), num_cols)
+print("Categorical (%d):" % len(cat_cols), cat_cols)
+
+prep = make_preprocessor(num_cols, cat_cols, scale=True)
+Xtr = prep.fit_transform(train.drop(columns=TARGET))      # fit on TRAIN only
+Xte = prep.transform(test.drop(columns=TARGET))           # test only transformed with the train statistics
+names = prep.get_feature_names_out()
+print("Encoded feature count:", len(names))
+
+scaled = [i for i, nme in enumerate(names) if nme.startswith("num__")]
+print("\nScaled numeric means  – train: %s" % np.round(Xtr[:, scaled].mean(0), 3))
+print("Scaled numeric means  – test : %s   (not exactly 0 = test did not influence the scaler)" % np.round(Xte[:, scaled].mean(0), 3))
+
+# ## 3. What is data leakage, and where could it happen here?
+# **Data leakage** means information that would not be available at prediction time (the test rows, or the answer itself) influences model building, so the reported score is better than real-world performance.
+# 
+# | # | Possible leak | Status in this project | Evidence |
+# |---|---|---|---|
+# | 1 | Scaler / imputer / encoder fitted on all data | **Prevented** – inside the `Pipeline`, refit in every CV fold | Section 4 |
+# | 2 | Cleaning rules using dataset statistics | **Not applicable** – only fixed row-wise rules (Notebook 02) | Notebook 02 |
+# | 3 | Feature engineering using other rows | **Prevented** – row-wise only, tested | Notebook 03 §3 |
+# | 4 | Target (`Churn`) or a copy of it among the inputs | **Prevented** – `Churn` is removed, `customerID` dropped | Section 5 |
+# | 5 | Hyper-parameters chosen on the test set | **Prevented** – `GridSearchCV` on training folds; test used once at the end | Notebooks 05–07 |
+# | 6 | Decision threshold chosen on the test set | **Prevented** – chosen on out-of-fold *training* predictions | Notebooks 05–07 |
+# | 7 | Feature importance / model selection on test data | **Prevented** – permutation importance on a *training* sample; model choice on CV | Notebooks 05–08 |
+# | 8 | The same customer profile in both train and test | **Checked** – exact duplicates counted | Section 6 |
+# | 9 | Information from the future (tenure/charges of customers who already left) | **Cannot be removed with this data** – stated as a limitation | Section 7 |
+
+# ## 4. Demonstration A – scaling before the split / before cross-validation
+# The **leaky** version fits one `StandardScaler` on the whole training set and then runs cross-validation on the scaled array (every validation fold has helped to compute the mean and std). The **correct** version puts the scaler in a `Pipeline`. The difference is usually small for a scaler – but it is not zero, and for target-aware steps it can be huge.
+
+# In[4]:
+
+Xdf, ydf = train.drop(columns=TARGET), train[TARGET]
+cv = cv_splitter()
+
+# Leaky: scale numeric columns on the entire training set, THEN cross-validate
+leaky_prep = make_preprocessor(num_cols, cat_cols, scale=True)
+X_leaky = leaky_prep.fit_transform(Xdf)                  # <- fitted on all training rows, including validation folds
+
+rows = []
+for name, clf in [("KNN (k=5)", KNeighborsClassifier()), ("Logistic Regression", LogisticRegression(max_iter=1000))]:
+    leaky = cross_validate(clf, X_leaky, ydf, cv=cv, scoring="roc_auc")["test_score"]
+    right = cross_validate(make_pipeline(clf, num_cols, cat_cols, scale=True), Xdf, ydf, cv=cv, scoring="roc_auc")["test_score"]
+    rows.append({"Model": name, "Leaky CV ROC-AUC": leaky.mean(), "Correct CV ROC-AUC": right.mean(),
+                 "Optimism (leaky − correct)": leaky.mean() - right.mean()})
+leak_a = pd.DataFrame(rows).round(4); leak_a
+
+# **Finding:** for a `StandardScaler` the leak is **practically zero here** (difference ≈ 0.0001 ROC-AUC). With 5,600 rows, the mean and standard deviation of 4,500 rows are almost identical to those of all 5,600, so the validation fold barely changes the scaler. This is a useful, honest result – but it does **not** make the shortcut safe in general: steps that look at the *labels* or at *rare patterns* (target encoding, feature selection, SMOTE, PCA fitted on everything, a threshold or hyper-parameters picked on the test set) can inflate scores a lot, as the next demonstration shows. Since the leak-free pipeline costs nothing, it is used everywhere. (Note: lab code such as `GridSearchCV(...).fit(X, y)` on the *whole* dataset is fine for teaching, but in this coursework all tuning is done on the training split only.)
+
+# ## 5. Demonstration B – target leakage
+# Add a column that secretly contains the answer (here: the label plus a little noise, mimicking e.g. a *cancellation date* or *retention-call outcome* column). The score becomes unrealistically perfect – the model has not learned churn, it reads the answer.
+
+# In[5]:
+
+rng = np.random.RandomState(SEED)
+Xleak = Xdf.copy()
+Xleak["leaky_column"] = ydf.values + rng.normal(0, 0.2, len(ydf))
+num_l, cat_l = num_cols + ["leaky_column"], cat_cols
+honest = cross_validate(make_pipeline(LogisticRegression(max_iter=1000), num_cols, cat_cols), Xdf, ydf, cv=cv, scoring="roc_auc")["test_score"].mean()
+cheat = cross_validate(make_pipeline(LogisticRegression(max_iter=1000), num_l, cat_l), Xleak, ydf, cv=cv, scoring="roc_auc")["test_score"].mean()
+print("Honest Logistic Regression CV ROC-AUC : %.3f" % honest)
+print("With a leaky column                   : %.3f   <- too good to be true" % cheat)
+# the real inputs of the project can never contain the target:
+assert TARGET not in num_cols + cat_cols and "customerID" not in num_cols + cat_cols
+print("Project inputs contain no target / ID column: OK")
+
+# ## 6. Duplicates across train and test
+# Exact copies of a training row in the test set would be remembered (KNN, deep trees) and inflate the score.
+
+# In[6]:
+
+feat_cols = num_cols + cat_cols
+dup_within = int(df.duplicated(subset=feat_cols + [TARGET]).sum())
+n_overlap = test.merge(train[feat_cols + [TARGET]].drop_duplicates(), on=feat_cols + [TARGET], how="left", indicator=True)["_merge"].eq("both").sum()
+print("Rows duplicated (same inputs and label) in the whole dataset:", dup_within)
+print("Test rows that have an identical twin in the training set  :", int(n_overlap), "of", len(test), "(%.1f%%)" % (100 * n_overlap / len(test)))
+
+# **Finding:** 41 rows in the whole dataset repeat the inputs *and* the label of an earlier row, and 8 of the 1,409 test rows (0.6%) have an identical twin in the training set. That is too few to change any conclusion, and distinct customers can legitimately share a profile (a month-to-month, fibre, electronic-check customer with the same services), so the rows are kept and the overlap is reported.
+
+# ## 7. A leak that cannot be removed with this data
+# The Telco file is a **snapshot**. For customers who already churned, `tenure` and `TotalCharges` stop at the moment they left, whereas retained customers are still accumulating tenure. A real deployment would score *current* customers whose future tenure is unknown, so part of the strong `tenure` signal reflects *when the snapshot was taken* rather than information available in advance. There is no date column to split by time, so this cannot be fixed here – it is reported as a limitation (the true out-of-time performance is probably somewhat lower than the test scores in this project).
+
+
+==============================================================================
+FILE: notebooks/05_model_knn.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 05 – K-Nearest Neighbours
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `data/train.csv`, `data/test.csv` (Notebook 04)  
+# **Outputs:** `results/knn_metrics.csv`, `results/knn_preds.csv`, `results/knn_best.json`, `results/knn_permutation_importance.csv`, `models/knn.joblib`
+# 
+# **Contents**
+# 1. Baseline – library defaults (Setting A)
+# 2. Hyper-parameter tuning (Setting B)
+# 3. Baseline vs tuned (cross-validation) and overfitting check
+# 4. Decision threshold (chosen on out-of-fold training predictions)
+# 5. Final evaluation on the held-out test set (once)
+# 6. Feature importance
+# 7. Interpretation
+# 8. Save results
+# 
+# **Data-leakage safeguards in this notebook:** the scaler / imputer / encoder are *inside* the `Pipeline`, so cross-validation refits them on each training fold only; the grid search and the threshold use training data only; the test set is first used in section 5.
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+
+# In[2]:
+
+from sklearn.base import clone
+from sklearn.model_selection import GridSearchCV, cross_validate, cross_val_predict
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
+import joblib
+from sklearn.neighbors import KNeighborsClassifier
+
+NAME, KEY = "KNN", "knn"
+
+# In[3]:
+
+train, test = load_split(DATA)
+num_cols, cat_cols = feature_lists(train)               # model inputs (no gender, no target)
+X_train, y_train = train.drop(columns=TARGET), train[TARGET]
+cv = cv_splitter()                                      # the same 5 stratified folds for every model
+print("Train:", X_train.shape, "| numeric inputs:", len(num_cols), "| categorical inputs:", len(cat_cols))
+print("The test set (%d rows) is not touched until section 5." % len(test))
+
+# ## 1. Baseline – library-default hyper-parameters (Setting A)
+# The classifier uses scikit-learn defaults (n_neighbors = 5, uniform weights, Euclidean distance p = 2). Preprocessing is the leak-free pipeline from Notebook 04. Scores are 5-fold cross-validation on the training set (no test data).
+
+# In[4]:
+
+baseline = make_pipeline(KNeighborsClassifier(), num_cols, cat_cols, scale=True)
+print(baseline.named_steps["clf"])
+
+base_cv = cross_validate(baseline, X_train, y_train, cv=cv, scoring=SCORING, return_train_score=True, n_jobs=-1)
+baseline_cv = cv_means(base_cv)
+pd.Series({METRIC_LABELS[k]: v for k, v in baseline_cv.items()}, name="Baseline (5-fold CV, train)").round(4).to_frame()
+
+# ## 2. Hyper-parameter tuning (Setting B)
+# `GridSearchCV` with the same stratified 5-fold CV, optimising **ROC-AUC** (threshold-independent, suitable for imbalanced data). The whole pipeline is searched, so the preprocessing is refitted inside every fold. No class weights are used for any model, so the three models are treated identically with respect to class imbalance (class weights are tested separately in Notebook 09).
+
+# In[5]:
+
+grid = {"clf__n_neighbors": [3, 5, 7, 11, 15, 21, 31, 41, 51, 71, 101, 151],
+              "clf__weights": ["uniform", "distance"],
+              "clf__p": [1, 2]}
+gs = GridSearchCV(make_pipeline(KNeighborsClassifier(), num_cols, cat_cols, scale=True),
+                  grid, cv=cv, scoring="roc_auc", n_jobs=-1, refit=True, return_train_score=True)
+gs.fit(X_train, y_train)
+
+print("Best parameters :", gs.best_params_)
+print("Best CV ROC-AUC : %.4f" % gs.best_score_)
+res = pd.DataFrame(gs.cv_results_)
+res.sort_values("rank_test_score")[["params", "mean_train_score", "mean_test_score", "std_test_score"]].head(8).round(4)
+
+# ### Effect of the hyper-parameters
+
+# In[6]:
+
+fig, ax = plt.subplots(figsize=(6.5, 4))
+for (w, p), g in res.groupby(["param_clf__weights", "param_clf__p"]):
+    g = g.sort_values("param_clf__n_neighbors")
+    ax.plot(g["param_clf__n_neighbors"], g["mean_test_score"], marker="o", label=f"CV, weights={w}, p={p}")
+ax.set_xscale("log"); ax.set_xlabel("k (n_neighbors, log scale)"); ax.set_ylabel("CV ROC-AUC")
+ax.set_title("KNN – CV ROC-AUC vs k"); ax.legend(fontsize=8); plt.tight_layout(); plt.show()
+edge = {k: (v in (min(grid[k]), max(grid[k]))) for k, v in gs.best_params_.items() if k == "clf__n_neighbors"}
+print("Best value on the edge of the searched grid?", edge)
+
+# ## 3. Baseline vs tuned (cross-validation) and overfitting check
+# Both settings are scored with the same 5 folds. The tuned CV scores are slightly optimistic because the same folds picked the hyper-parameters – the unbiased numbers are the test-set results in section 5. A large gap between the training score and the CV score means the model memorises the training data.
+
+# In[7]:
+
+final = gs.best_estimator_
+tuned_res = cross_validate(final, X_train, y_train, cv=cv, scoring=SCORING, return_train_score=True, n_jobs=-1)
+tuned_cv = cv_means(tuned_res)
+
+vs = pd.DataFrame({"Baseline": [baseline_cv[k] for k in SCORING], "Tuned": [tuned_cv[k] for k in SCORING]},
+                  index=[METRIC_LABELS[k] for k in SCORING])
+display(vs.round(4))
+
+gap = pd.DataFrame({"Train ROC-AUC": [np.mean(base_cv["train_roc_auc"]), np.mean(tuned_res["train_roc_auc"])],
+                    "CV ROC-AUC": [baseline_cv["roc_auc"], tuned_cv["roc_auc"]]}, index=["Baseline", "Tuned"])
+gap["Gap (train − CV)"] = gap["Train ROC-AUC"] - gap["CV ROC-AUC"]
+display(gap.round(4))
+
+# **Overfitting check:** the default KNN (k = 5) overfits clearly – training ROC-AUC 0.903 vs 0.785 in cross-validation (gap 0.118) – because with few neighbours each prediction follows local noise (and in the training score each point is its own nearest neighbour). The tuned model (k = 101, Manhattan distance) has a gap of only 0.006 (0.846 vs 0.840). The best k lies inside the grid (151 was also tried), so the search was not cut short.
+
+# ## 4. Decision threshold
+# The churn class is only about 26.5% of the data, so a 0.5 cut-off is not necessarily the best operating point. The threshold that maximises F1 is chosen from **out-of-fold predictions on the training set** – the test set plays no role in this choice.
+
+# In[8]:
+
+# Out-of-fold probabilities: every training row is predicted by a model that never saw it
+oof = cross_val_predict(clone(final), X_train, y_train, cv=cv, method="predict_proba", n_jobs=-1)[:, 1]
+threshold = best_f1_threshold(y_train, oof)
+print("Decision threshold that maximises F1 on out-of-fold TRAIN predictions: %.3f" % threshold)
+
+ts = np.linspace(0.05, 0.95, 91)
+m = pd.DataFrame([metric_dict(y_train, oof, t) for t in ts], index=ts)
+fig, ax = plt.subplots(figsize=(6.5, 4))
+for col, lab in [("precision", "Precision"), ("recall", "Recall"), ("f1", "F1")]:
+    ax.plot(m.index, m[col], label=lab)
+ax.axvline(threshold, color="k", ls="--", lw=1, label=f"chosen = {threshold:.2f}"); ax.axvline(0.5, color="grey", ls=":", lw=1, label="default 0.5")
+ax.set_xlabel("decision threshold"); ax.set_title(f"{NAME} – out-of-fold train metrics vs threshold"); ax.legend(fontsize=8)
+plt.tight_layout(); plt.show()
+
+# ## 5. Final evaluation on the held-out test set (once)
+# The test set is used here for the first time: the baseline and the tuned model are refit on the full training set and scored once. All decisions (hyper-parameters, threshold) were already fixed.
+
+# In[9]:
+
+test_X, y_test = test.drop(columns=TARGET), test[TARGET]
+
+baseline.fit(X_train, y_train)                         # refit on the full training set
+score_base = baseline.predict_proba(test_X)[:, 1]
+score_tuned = final.predict_proba(test_X)[:, 1]        # `final` was already refit on the full training set by GridSearchCV
+
+test_rows = {"Baseline": metric_dict(y_test, score_base, 0.5),
+             "Tuned": metric_dict(y_test, score_tuned, 0.5),
+             "Tuned + threshold": metric_dict(y_test, score_tuned, threshold)}
+test_table = pd.DataFrame(test_rows).T.rename(columns=METRIC_LABELS)
+test_table.insert(0, "Threshold", [0.5, 0.5, threshold])
+display(test_table.round(4))
+
+pred_thr = (score_tuned >= threshold).astype(int)
+fig, axes = plt.subplots(1, 2, figsize=(8, 3.5))
+for ax, (title, p) in zip(axes, [("Tuned, threshold 0.5", (score_tuned >= 0.5).astype(int)), (f"Tuned, threshold {threshold:.2f}", pred_thr)]):
+    ConfusionMatrixDisplay(confusion_matrix(y_test, p), display_labels=["Retained", "Churned"]).plot(ax=ax, colorbar=False, cmap="Blues")
+    ax.set_title(title)
+plt.tight_layout(); plt.show()
+
+# **Test result:** tuned KNN reaches ROC-AUC 0.834 (CV 0.840, so the CV estimate was reliable) and, at the default threshold, accuracy 0.797 but recall only 0.596 – it misses about 40% of churners. Moving the threshold to 0.42 (chosen on training data) lifts recall to 0.709 at the cost of precision (0.549) and accuracy (0.768): F1 0.609 → 0.618. KNN has no class-weight option, which is why the threshold is the only imbalance tool available for this model.
+
+# ## 6. Feature importance
+# ### 6.1 Permutation importance (same method for all three models)
+# Shuffle one original feature and measure how much the ROC-AUC drops – a big drop means the model relies on that feature. It is computed on a sample of the **training** data. `gender` is not a model input, so it is not part of this ranking.
+
+# In[10]:
+
+sample = X_train.sample(1500, random_state=SEED)       # TRAIN rows only – the test set stays untouched
+y_sample = y_train.loc[sample.index]
+pi = permutation_importance(final, sample[num_cols + cat_cols], y_sample, scoring="roc_auc",
+                            n_repeats=5, random_state=SEED, n_jobs=-1)
+importance = pd.Series(pi.importances_mean, index=num_cols + cat_cols).sort_values(ascending=False)
+top = importance.head(10)
+fig, ax = plt.subplots(figsize=(6.5, 4.2))
+sns.barplot(x=top.values, y=top.index, ax=ax, hue=top.index, palette="viridis", legend=False)
+ax.set_xlabel("drop in ROC-AUC when the feature is shuffled"); ax.set_title(f"{NAME} – permutation importance (train sample)")
+plt.tight_layout(); plt.show()
+importance.round(4).head(10).to_frame("ROC-AUC drop")
+
+# ### 6.2 Model-specific view
+# KNN has no coefficients or split counts, so permutation importance (section 6) is its feature-importance result.
+
+# In[11]:
+
+print("KNN has no built-in feature importance – see the permutation importance above.")
+
+# ## 7. Interpretation
+
+# * Tuning raised the cross-validated ROC-AUC from 0.785 to 0.840 (test 0.774 → 0.834). The main driver is a much larger *k* (101): averaging over many neighbours smooths out noisy neighbourhoods. Manhattan distance (p = 1) beat Euclidean, which suits the many one-hot columns.
+# * Permutation importance ranks `InternetService` and `Contract` highest, but the drops are small (< 0.01) because with k = 101 the prediction depends on many features at once – read this ranking cautiously.
+# * Weaknesses: slowest at prediction time (it keeps the whole training set), no built-in explanation of its predictions, over-predicts churn probabilities slightly (mean predicted 0.30 vs 0.27 observed, Notebook 08), and the weakest ranking quality of the three models.
+
+# ## 8. Save results for the comparison notebook
+# The CV columns are 5-fold scores on the training set; the Test columns are the held-out scores (the threshold row has no CV value because its threshold was selected on the same out-of-fold predictions).
+
+# In[12]:
+
+def row(setting, thr, cv_m, test_m):
+    out = {"Model": NAME, "Setting": setting, "Threshold": thr}
+    out.update({f"CV {METRIC_LABELS[k]}": (cv_m[k] if cv_m else np.nan) for k in SCORING})
+    out.update({f"Test {METRIC_LABELS[k]}": test_m[k] for k in SCORING})
+    return out
+
+pd.DataFrame([row("Baseline", 0.5, baseline_cv, test_rows["Baseline"]),
+              row("Tuned", 0.5, tuned_cv, test_rows["Tuned"]),
+              row("Tuned + threshold", threshold, None, test_rows["Tuned + threshold"])]
+             ).to_csv(RESULTS / f"{KEY}_metrics.csv", index=False)
+
+pd.DataFrame({"y_true": y_test.values, "y_score": score_tuned, "y_score_baseline": score_base,
+              "y_pred_default": (score_tuned >= 0.5).astype(int), "y_pred_thr": pred_thr}
+             ).to_csv(RESULTS / f"{KEY}_preds.csv", index=False)
+importance.to_csv(RESULTS / f"{KEY}_permutation_importance.csv", header=["roc_auc_drop"])
+json.dump({"best_params": {k: (None if v is None else v) for k, v in gs.best_params_.items()},
+           "threshold": threshold, "best_cv_roc_auc": gs.best_score_}, open(RESULTS / f"{KEY}_best.json", "w"), indent=2, default=str)
+joblib.dump(final, MODELS / f"{KEY}.joblib")
+print("Saved metrics, predictions, importance, best parameters and the fitted pipeline for", NAME)
+
+
+==============================================================================
+FILE: notebooks/06_model_logistic_regression.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 06 – Logistic Regression
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `data/train.csv`, `data/test.csv` (Notebook 04)  
+# **Outputs:** `results/logistic_regression_metrics.csv`, `results/logistic_regression_preds.csv`, `results/logistic_regression_best.json`, `results/logistic_regression_permutation_importance.csv`, `models/logistic_regression.joblib`
+# 
+# **Contents**
+# 1. Baseline – library defaults (Setting A)
+# 2. Hyper-parameter tuning (Setting B)
+# 3. Baseline vs tuned (cross-validation) and overfitting check
+# 4. Decision threshold (chosen on out-of-fold training predictions)
+# 5. Final evaluation on the held-out test set (once)
+# 6. Feature importance
+# 7. Interpretation
+# 8. Save results
+# 
+# **Data-leakage safeguards in this notebook:** the scaler / imputer / encoder are *inside* the `Pipeline`, so cross-validation refits them on each training fold only; the grid search and the threshold use training data only; the test set is first used in section 5.
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+
+# In[2]:
+
+from sklearn.base import clone
+from sklearn.model_selection import GridSearchCV, cross_validate, cross_val_predict
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
+import joblib
+from sklearn.linear_model import LogisticRegression
+
+NAME, KEY = "Logistic Regression", "logistic_regression"
+
+# In[3]:
+
+train, test = load_split(DATA)
+num_cols, cat_cols = feature_lists(train)               # model inputs (no gender, no target)
+X_train, y_train = train.drop(columns=TARGET), train[TARGET]
+cv = cv_splitter()                                      # the same 5 stratified folds for every model
+print("Train:", X_train.shape, "| numeric inputs:", len(num_cols), "| categorical inputs:", len(cat_cols))
+print("The test set (%d rows) is not touched until section 5." % len(test))
+
+# ## 1. Baseline – library-default hyper-parameters (Setting A)
+# The classifier uses scikit-learn defaults (L2 penalty, C = 1, lbfgs solver, no class weights; `max_iter` raised to 1000 so the solver converges). Preprocessing is the leak-free pipeline from Notebook 04. Scores are 5-fold cross-validation on the training set (no test data).
+
+# In[4]:
+
+baseline = make_pipeline(LogisticRegression(max_iter=1000), num_cols, cat_cols, scale=True)
+print(baseline.named_steps["clf"])
+
+base_cv = cross_validate(baseline, X_train, y_train, cv=cv, scoring=SCORING, return_train_score=True, n_jobs=-1)
+baseline_cv = cv_means(base_cv)
+pd.Series({METRIC_LABELS[k]: v for k, v in baseline_cv.items()}, name="Baseline (5-fold CV, train)").round(4).to_frame()
+
+# ## 2. Hyper-parameter tuning (Setting B)
+# `GridSearchCV` with the same stratified 5-fold CV, optimising **ROC-AUC** (threshold-independent, suitable for imbalanced data). The whole pipeline is searched, so the preprocessing is refitted inside every fold. No class weights are used for any model, so the three models are treated identically with respect to class imbalance (class weights are tested separately in Notebook 09).
+
+# In[5]:
+
+grid = {"clf__C": [0.001, 0.01, 0.1, 1, 10, 100],
+              "clf__penalty": ["l1", "l2"]}
+gs = GridSearchCV(make_pipeline(LogisticRegression(solver="liblinear", max_iter=2000, random_state=SEED), num_cols, cat_cols, scale=True),
+                  grid, cv=cv, scoring="roc_auc", n_jobs=-1, refit=True, return_train_score=True)
+gs.fit(X_train, y_train)
+
+print("Best parameters :", gs.best_params_)
+print("Best CV ROC-AUC : %.4f" % gs.best_score_)
+res = pd.DataFrame(gs.cv_results_)
+res.sort_values("rank_test_score")[["params", "mean_train_score", "mean_test_score", "std_test_score"]].head(8).round(4)
+
+# ### Effect of the hyper-parameters
+
+# In[6]:
+
+fig, ax = plt.subplots(figsize=(6.5, 4))
+for pen, g in res.groupby("param_clf__penalty"):
+    g = g.sort_values("param_clf__C")
+    ax.semilogx(g["param_clf__C"], g["mean_test_score"], marker="o", label=f"CV ({pen})")
+    ax.semilogx(g["param_clf__C"], g["mean_train_score"], marker="x", ls="--", label=f"Train ({pen})")
+ax.set_xlabel("C (inverse regularisation strength)"); ax.set_ylabel("ROC-AUC")
+ax.set_title("Logistic Regression – ROC-AUC vs C"); ax.legend(fontsize=8); plt.tight_layout(); plt.show()
+print("Best C on the edge of the searched grid?", gs.best_params_["clf__C"] in (min(grid["clf__C"]), max(grid["clf__C"])))
+
+# ## 3. Baseline vs tuned (cross-validation) and overfitting check
+# Both settings are scored with the same 5 folds. The tuned CV scores are slightly optimistic because the same folds picked the hyper-parameters – the unbiased numbers are the test-set results in section 5. A large gap between the training score and the CV score means the model memorises the training data.
+
+# In[7]:
+
+final = gs.best_estimator_
+tuned_res = cross_validate(final, X_train, y_train, cv=cv, scoring=SCORING, return_train_score=True, n_jobs=-1)
+tuned_cv = cv_means(tuned_res)
+
+vs = pd.DataFrame({"Baseline": [baseline_cv[k] for k in SCORING], "Tuned": [tuned_cv[k] for k in SCORING]},
+                  index=[METRIC_LABELS[k] for k in SCORING])
+display(vs.round(4))
+
+gap = pd.DataFrame({"Train ROC-AUC": [np.mean(base_cv["train_roc_auc"]), np.mean(tuned_res["train_roc_auc"])],
+                    "CV ROC-AUC": [baseline_cv["roc_auc"], tuned_cv["roc_auc"]]}, index=["Baseline", "Tuned"])
+gap["Gap (train − CV)"] = gap["Train ROC-AUC"] - gap["CV ROC-AUC"]
+display(gap.round(4))
+
+# **Overfitting check:** Logistic Regression hardly overfits – train vs CV ROC-AUC is 0.851 vs 0.846 for the baseline (gap 0.005) and 0.849 vs 0.846 for the tuned model (gap 0.004). With 48 encoded features and about 5,600 training rows a linear model has little room to memorise. The best C (0.1, L1 penalty) lies inside the grid.
+
+# ## 4. Decision threshold
+# The churn class is only about 26.5% of the data, so a 0.5 cut-off is not necessarily the best operating point. The threshold that maximises F1 is chosen from **out-of-fold predictions on the training set** – the test set plays no role in this choice.
+
+# In[8]:
+
+# Out-of-fold probabilities: every training row is predicted by a model that never saw it
+oof = cross_val_predict(clone(final), X_train, y_train, cv=cv, method="predict_proba", n_jobs=-1)[:, 1]
+threshold = best_f1_threshold(y_train, oof)
+print("Decision threshold that maximises F1 on out-of-fold TRAIN predictions: %.3f" % threshold)
+
+ts = np.linspace(0.05, 0.95, 91)
+m = pd.DataFrame([metric_dict(y_train, oof, t) for t in ts], index=ts)
+fig, ax = plt.subplots(figsize=(6.5, 4))
+for col, lab in [("precision", "Precision"), ("recall", "Recall"), ("f1", "F1")]:
+    ax.plot(m.index, m[col], label=lab)
+ax.axvline(threshold, color="k", ls="--", lw=1, label=f"chosen = {threshold:.2f}"); ax.axvline(0.5, color="grey", ls=":", lw=1, label="default 0.5")
+ax.set_xlabel("decision threshold"); ax.set_title(f"{NAME} – out-of-fold train metrics vs threshold"); ax.legend(fontsize=8)
+plt.tight_layout(); plt.show()
+
+# ## 5. Final evaluation on the held-out test set (once)
+# The test set is used here for the first time: the baseline and the tuned model are refit on the full training set and scored once. All decisions (hyper-parameters, threshold) were already fixed.
+
+# In[9]:
+
+test_X, y_test = test.drop(columns=TARGET), test[TARGET]
+
+baseline.fit(X_train, y_train)                         # refit on the full training set
+score_base = baseline.predict_proba(test_X)[:, 1]
+score_tuned = final.predict_proba(test_X)[:, 1]        # `final` was already refit on the full training set by GridSearchCV
+
+test_rows = {"Baseline": metric_dict(y_test, score_base, 0.5),
+             "Tuned": metric_dict(y_test, score_tuned, 0.5),
+             "Tuned + threshold": metric_dict(y_test, score_tuned, threshold)}
+test_table = pd.DataFrame(test_rows).T.rename(columns=METRIC_LABELS)
+test_table.insert(0, "Threshold", [0.5, 0.5, threshold])
+display(test_table.round(4))
+
+pred_thr = (score_tuned >= threshold).astype(int)
+fig, axes = plt.subplots(1, 2, figsize=(8, 3.5))
+for ax, (title, p) in zip(axes, [("Tuned, threshold 0.5", (score_tuned >= 0.5).astype(int)), (f"Tuned, threshold {threshold:.2f}", pred_thr)]):
+    ConfusionMatrixDisplay(confusion_matrix(y_test, p), display_labels=["Retained", "Churned"]).plot(ax=ax, colorbar=False, cmap="Blues")
+    ax.set_title(title)
+plt.tight_layout(); plt.show()
+
+# **Test result:** tuning changed nothing measurable – ROC-AUC 0.846 → 0.846 in CV and 0.842 → 0.842 on the test set – so the defaults were already near-optimal. The decision threshold is what matters: at 0.5 recall is only 0.511 (precision 0.668); at the chosen threshold of 0.29 recall rises to 0.770 (precision 0.519, F1 0.579 → 0.620).
+
+# ## 6. Feature importance
+# ### 6.1 Permutation importance (same method for all three models)
+# Shuffle one original feature and measure how much the ROC-AUC drops – a big drop means the model relies on that feature. It is computed on a sample of the **training** data. `gender` is not a model input, so it is not part of this ranking.
+
+# In[10]:
+
+sample = X_train.sample(1500, random_state=SEED)       # TRAIN rows only – the test set stays untouched
+y_sample = y_train.loc[sample.index]
+pi = permutation_importance(final, sample[num_cols + cat_cols], y_sample, scoring="roc_auc",
+                            n_repeats=5, random_state=SEED, n_jobs=-1)
+importance = pd.Series(pi.importances_mean, index=num_cols + cat_cols).sort_values(ascending=False)
+top = importance.head(10)
+fig, ax = plt.subplots(figsize=(6.5, 4.2))
+sns.barplot(x=top.values, y=top.index, ax=ax, hue=top.index, palette="viridis", legend=False)
+ax.set_xlabel("drop in ROC-AUC when the feature is shuffled"); ax.set_title(f"{NAME} – permutation importance (train sample)")
+plt.tight_layout(); plt.show()
+importance.round(4).head(10).to_frame("ROC-AUC drop")
+
+# ### 6.2 Model-specific view
+# Numeric inputs are standardised, so coefficient sizes are comparable. Red raises churn risk, blue lowers it. Coefficients are *conditional on all other features*, so they should not be read in isolation.
+
+# In[11]:
+
+names = [n.split("__", 1)[1] for n in final.named_steps["prep"].get_feature_names_out()]
+coef = pd.Series(final.named_steps["clf"].coef_[0], index=names).sort_values()
+show = pd.concat([coef.head(8), coef.tail(8)])
+fig, ax = plt.subplots(figsize=(7, 5.5))
+ax.barh(show.index, show.values, color=["#4C72B0" if v < 0 else "#C44E52" for v in show.values])
+ax.axvline(0, color="k", lw=1); ax.set_title("Logistic Regression – largest coefficients"); plt.tight_layout(); plt.show()
+print("Coefficients set to exactly zero by the penalty:", int((coef == 0).sum()), "of", len(coef))
+coef.to_csv(RESULTS / f"{KEY}_coefficients.csv", header=["coefficient"])
+
+# ## 7. Interpretation
+
+# * Raises churn risk: higher monthly charges (+0.81), paperless billing (+0.31), electronic-check payment (+0.25). Lowers it: a two-year contract (−1.18), longer tenure (−0.78), a one-year contract (−0.55), online security (−0.48) and tech support (−0.44). The L1 penalty set 26 of the 48 coefficients to exactly zero – an automatic form of feature selection.
+# * Coefficients are *conditional on all other features*, so they should not be read in isolation. For example `PhoneService_Yes` has a large negative coefficient (−0.89) although phone service alone barely relates to churn in the EDA; it mainly adjusts for internet service and monthly charges. Likewise `tenure`, `MonthlyCharges`, `TotalCharges` and `avg_monthly_spend` are strongly related, so credit is shared between them (`tenure` and `MonthlyCharges` show the largest permutation importance, probably because they carry most of the numeric signal that the related columns share).
+# * Strengths: transparent, fast, best-behaved on overfitting, and as accurate in ranking customers as the Random Forest (Notebook 08).
+
+# ## 8. Save results for the comparison notebook
+# The CV columns are 5-fold scores on the training set; the Test columns are the held-out scores (the threshold row has no CV value because its threshold was selected on the same out-of-fold predictions).
+
+# In[12]:
+
+def row(setting, thr, cv_m, test_m):
+    out = {"Model": NAME, "Setting": setting, "Threshold": thr}
+    out.update({f"CV {METRIC_LABELS[k]}": (cv_m[k] if cv_m else np.nan) for k in SCORING})
+    out.update({f"Test {METRIC_LABELS[k]}": test_m[k] for k in SCORING})
+    return out
+
+pd.DataFrame([row("Baseline", 0.5, baseline_cv, test_rows["Baseline"]),
+              row("Tuned", 0.5, tuned_cv, test_rows["Tuned"]),
+              row("Tuned + threshold", threshold, None, test_rows["Tuned + threshold"])]
+             ).to_csv(RESULTS / f"{KEY}_metrics.csv", index=False)
+
+pd.DataFrame({"y_true": y_test.values, "y_score": score_tuned, "y_score_baseline": score_base,
+              "y_pred_default": (score_tuned >= 0.5).astype(int), "y_pred_thr": pred_thr}
+             ).to_csv(RESULTS / f"{KEY}_preds.csv", index=False)
+importance.to_csv(RESULTS / f"{KEY}_permutation_importance.csv", header=["roc_auc_drop"])
+json.dump({"best_params": {k: (None if v is None else v) for k, v in gs.best_params_.items()},
+           "threshold": threshold, "best_cv_roc_auc": gs.best_score_}, open(RESULTS / f"{KEY}_best.json", "w"), indent=2, default=str)
+joblib.dump(final, MODELS / f"{KEY}.joblib")
+print("Saved metrics, predictions, importance, best parameters and the fitted pipeline for", NAME)
+
+
+==============================================================================
+FILE: notebooks/07_model_random_forest.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 07 – Random Forest
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `data/train.csv`, `data/test.csv` (Notebook 04)  
+# **Outputs:** `results/random_forest_metrics.csv`, `results/random_forest_preds.csv`, `results/random_forest_best.json`, `results/random_forest_permutation_importance.csv`, `models/random_forest.joblib`
+# 
+# **Contents**
+# 1. Baseline – library defaults (Setting A)
+# 2. Hyper-parameter tuning (Setting B)
+# 3. Baseline vs tuned (cross-validation) and overfitting check
+# 4. Decision threshold (chosen on out-of-fold training predictions)
+# 5. Final evaluation on the held-out test set (once)
+# 6. Feature importance
+# 7. Interpretation
+# 8. Save results
+# 
+# **Data-leakage safeguards in this notebook:** the scaler / imputer / encoder are *inside* the `Pipeline`, so cross-validation refits them on each training fold only; the grid search and the threshold use training data only; the test set is first used in section 5.
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+
+# In[2]:
+
+from sklearn.base import clone
+from sklearn.model_selection import GridSearchCV, cross_validate, cross_val_predict
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
+import joblib
+from sklearn.ensemble import RandomForestClassifier
+
+NAME, KEY = "Random Forest", "random_forest"
+
+# In[3]:
+
+train, test = load_split(DATA)
+num_cols, cat_cols = feature_lists(train)               # model inputs (no gender, no target)
+X_train, y_train = train.drop(columns=TARGET), train[TARGET]
+cv = cv_splitter()                                      # the same 5 stratified folds for every model
+print("Train:", X_train.shape, "| numeric inputs:", len(num_cols), "| categorical inputs:", len(cat_cols))
+print("The test set (%d rows) is not touched until section 5." % len(test))
+
+# ## 1. Baseline – library-default hyper-parameters (Setting A)
+# The classifier uses scikit-learn defaults (100 trees, unlimited depth, `min_samples_leaf = 1`, no class weights; `random_state` fixed). Random Forest is scale-invariant, so no scaler is used. Preprocessing is the leak-free pipeline from Notebook 04. Scores are 5-fold cross-validation on the training set (no test data).
+
+# In[4]:
+
+baseline = make_pipeline(RandomForestClassifier(random_state=SEED), num_cols, cat_cols, scale=False)
+print(baseline.named_steps["clf"])
+
+base_cv = cross_validate(baseline, X_train, y_train, cv=cv, scoring=SCORING, return_train_score=True, n_jobs=-1)
+baseline_cv = cv_means(base_cv)
+pd.Series({METRIC_LABELS[k]: v for k, v in baseline_cv.items()}, name="Baseline (5-fold CV, train)").round(4).to_frame()
+
+# ## 2. Hyper-parameter tuning (Setting B)
+# `GridSearchCV` with the same stratified 5-fold CV, optimising **ROC-AUC** (threshold-independent, suitable for imbalanced data). The whole pipeline is searched, so the preprocessing is refitted inside every fold. No class weights are used for any model, so the three models are treated identically with respect to class imbalance (class weights are tested separately in Notebook 09).
+
+# In[5]:
+
+grid = {"clf__max_depth": [3, 5, 7, 10, None],
+              "clf__min_samples_leaf": [1, 5, 10, 20, 30]}
+gs = GridSearchCV(make_pipeline(RandomForestClassifier(n_estimators=200, max_features="sqrt", random_state=SEED), num_cols, cat_cols, scale=False),
+                  grid, cv=cv, scoring="roc_auc", n_jobs=-1, refit=True, return_train_score=True)
+gs.fit(X_train, y_train)
+
+print("Best parameters :", gs.best_params_)
+print("Best CV ROC-AUC : %.4f" % gs.best_score_)
+res = pd.DataFrame(gs.cv_results_)
+res.sort_values("rank_test_score")[["params", "mean_train_score", "mean_test_score", "std_test_score"]].head(8).round(4)
+
+# ### Effect of the hyper-parameters
+
+# In[6]:
+
+res["depth"] = res["params"].apply(lambda p: str(p["clf__max_depth"]))
+order = ["3", "5", "7", "10", "None"]
+fig, ax = plt.subplots(figsize=(6.5, 4))
+for leaf, g in res.groupby("param_clf__min_samples_leaf"):
+    g = g.set_index("depth").loc[order]
+    ax.plot(g.index, g["mean_test_score"], marker="o", label=f"CV, min_samples_leaf={leaf}")
+    ax.plot(g.index, g["mean_train_score"], marker="x", ls="--", alpha=.5)
+ax.set_xlabel("max_depth"); ax.set_ylabel("ROC-AUC (solid = CV, dashed = train)")
+ax.set_title("Random Forest – tree depth and leaf size"); ax.legend(fontsize=8); plt.tight_layout(); plt.show()
+best = gs.best_params_
+print("Best parameters on the edge of the searched grid?",
+      {"max_depth": best["clf__max_depth"] in (3, None), "min_samples_leaf": best["clf__min_samples_leaf"] in (1, 30)})
+
+# ## 3. Baseline vs tuned (cross-validation) and overfitting check
+# Both settings are scored with the same 5 folds. The tuned CV scores are slightly optimistic because the same folds picked the hyper-parameters – the unbiased numbers are the test-set results in section 5. A large gap between the training score and the CV score means the model memorises the training data.
+
+# In[7]:
+
+final = gs.best_estimator_
+tuned_res = cross_validate(final, X_train, y_train, cv=cv, scoring=SCORING, return_train_score=True, n_jobs=-1)
+tuned_cv = cv_means(tuned_res)
+
+vs = pd.DataFrame({"Baseline": [baseline_cv[k] for k in SCORING], "Tuned": [tuned_cv[k] for k in SCORING]},
+                  index=[METRIC_LABELS[k] for k in SCORING])
+display(vs.round(4))
+
+gap = pd.DataFrame({"Train ROC-AUC": [np.mean(base_cv["train_roc_auc"]), np.mean(tuned_res["train_roc_auc"])],
+                    "CV ROC-AUC": [baseline_cv["roc_auc"], tuned_cv["roc_auc"]]}, index=["Baseline", "Tuned"])
+gap["Gap (train − CV)"] = gap["Train ROC-AUC"] - gap["CV ROC-AUC"]
+display(gap.round(4))
+
+# **Overfitting check:** the default Random Forest memorises the training data – train ROC-AUC 0.9999 vs 0.825 in cross-validation (gap 0.175) – because fully grown trees fit every training row. Limiting the trees (`max_depth = 7`, `min_samples_leaf = 10`) cuts the gap to 0.035 (0.882 vs 0.847) and gives the best cross-validated AUC of all three models. Both best values lie inside the searched grid (depth 3–None, leaf 1–30), so the grid was not too narrow. The remaining gap shows the forest still fits the training data somewhat better than new data.
+
+# ## 4. Decision threshold
+# The churn class is only about 26.5% of the data, so a 0.5 cut-off is not necessarily the best operating point. The threshold that maximises F1 is chosen from **out-of-fold predictions on the training set** – the test set plays no role in this choice.
+
+# In[8]:
+
+# Out-of-fold probabilities: every training row is predicted by a model that never saw it
+oof = cross_val_predict(clone(final), X_train, y_train, cv=cv, method="predict_proba", n_jobs=-1)[:, 1]
+threshold = best_f1_threshold(y_train, oof)
+print("Decision threshold that maximises F1 on out-of-fold TRAIN predictions: %.3f" % threshold)
+
+ts = np.linspace(0.05, 0.95, 91)
+m = pd.DataFrame([metric_dict(y_train, oof, t) for t in ts], index=ts)
+fig, ax = plt.subplots(figsize=(6.5, 4))
+for col, lab in [("precision", "Precision"), ("recall", "Recall"), ("f1", "F1")]:
+    ax.plot(m.index, m[col], label=lab)
+ax.axvline(threshold, color="k", ls="--", lw=1, label=f"chosen = {threshold:.2f}"); ax.axvline(0.5, color="grey", ls=":", lw=1, label="default 0.5")
+ax.set_xlabel("decision threshold"); ax.set_title(f"{NAME} – out-of-fold train metrics vs threshold"); ax.legend(fontsize=8)
+plt.tight_layout(); plt.show()
+
+# ## 5. Final evaluation on the held-out test set (once)
+# The test set is used here for the first time: the baseline and the tuned model are refit on the full training set and scored once. All decisions (hyper-parameters, threshold) were already fixed.
+
+# In[9]:
+
+test_X, y_test = test.drop(columns=TARGET), test[TARGET]
+
+baseline.fit(X_train, y_train)                         # refit on the full training set
+score_base = baseline.predict_proba(test_X)[:, 1]
+score_tuned = final.predict_proba(test_X)[:, 1]        # `final` was already refit on the full training set by GridSearchCV
+
+test_rows = {"Baseline": metric_dict(y_test, score_base, 0.5),
+             "Tuned": metric_dict(y_test, score_tuned, 0.5),
+             "Tuned + threshold": metric_dict(y_test, score_tuned, threshold)}
+test_table = pd.DataFrame(test_rows).T.rename(columns=METRIC_LABELS)
+test_table.insert(0, "Threshold", [0.5, 0.5, threshold])
+display(test_table.round(4))
+
+pred_thr = (score_tuned >= threshold).astype(int)
+fig, axes = plt.subplots(1, 2, figsize=(8, 3.5))
+for ax, (title, p) in zip(axes, [("Tuned, threshold 0.5", (score_tuned >= 0.5).astype(int)), (f"Tuned, threshold {threshold:.2f}", pred_thr)]):
+    ConfusionMatrixDisplay(confusion_matrix(y_test, p), display_labels=["Retained", "Churned"]).plot(ax=ax, colorbar=False, cmap="Blues")
+    ax.set_title(title)
+plt.tight_layout(); plt.show()
+
+# **Test result:** tuned Random Forest ROC-AUC 0.844 (CV 0.847), PR-AUC 0.658. At threshold 0.5 its recall is only 0.479 (precision 0.673) because the minority class is under-predicted; at the chosen threshold of 0.31 recall is 0.770, precision 0.543, F1 0.637 (the best F1 of the three models, though not significantly better – see Notebook 08).
+
+# ## 6. Feature importance
+# ### 6.1 Permutation importance (same method for all three models)
+# Shuffle one original feature and measure how much the ROC-AUC drops – a big drop means the model relies on that feature. It is computed on a sample of the **training** data. `gender` is not a model input, so it is not part of this ranking.
+
+# In[10]:
+
+sample = X_train.sample(1500, random_state=SEED)       # TRAIN rows only – the test set stays untouched
+y_sample = y_train.loc[sample.index]
+pi = permutation_importance(final, sample[num_cols + cat_cols], y_sample, scoring="roc_auc",
+                            n_repeats=5, random_state=SEED, n_jobs=-1)
+importance = pd.Series(pi.importances_mean, index=num_cols + cat_cols).sort_values(ascending=False)
+top = importance.head(10)
+fig, ax = plt.subplots(figsize=(6.5, 4.2))
+sns.barplot(x=top.values, y=top.index, ax=ax, hue=top.index, palette="viridis", legend=False)
+ax.set_xlabel("drop in ROC-AUC when the feature is shuffled"); ax.set_title(f"{NAME} – permutation importance (train sample)")
+plt.tight_layout(); plt.show()
+importance.round(4).head(10).to_frame("ROC-AUC drop")
+
+# ### 6.2 Model-specific view
+# Built-in importance is impurity-based (mean decrease in impurity) on the *encoded* columns – it can favour high-cardinality or continuous features, which is why permutation importance (section 6) is the main comparison.
+
+# In[11]:
+
+names = [n.split("__", 1)[1] for n in final.named_steps["prep"].get_feature_names_out()]
+imp = pd.Series(final.named_steps["clf"].feature_importances_, index=names).sort_values(ascending=False).head(10)
+fig, ax = plt.subplots(figsize=(6, 4))
+sns.barplot(x=imp.values, y=imp.index, ax=ax, hue=imp.index, palette="viridis", legend=False)
+ax.set_title("Random Forest – top 10 impurity importances"); plt.tight_layout(); plt.show()
+
+# ## 7. Interpretation
+
+# * Tuning raised cross-validated ROC-AUC from 0.825 to 0.847 (test 0.824 → 0.844), mostly by limiting depth and leaf size (less overfitting).
+# * `Contract` is the most important feature by permutation importance (drop 0.037), followed by `InternetService` (0.022), `tenure` (0.016) and `TotalCharges` (0.011) – consistent with the EDA, where contract type had the strongest association with churn (Cramér's V ≈ 0.41).
+# * Strengths: captures interactions (e.g. fibre-optic × month-to-month) without hand-made terms. Weaknesses: less transparent than Logistic Regression, and despite its complexity its ROC-AUC advantage over the linear model is tiny and not statistically significant (Notebook 08).
+
+# ## 8. Save results for the comparison notebook
+# The CV columns are 5-fold scores on the training set; the Test columns are the held-out scores (the threshold row has no CV value because its threshold was selected on the same out-of-fold predictions).
+
+# In[12]:
+
+def row(setting, thr, cv_m, test_m):
+    out = {"Model": NAME, "Setting": setting, "Threshold": thr}
+    out.update({f"CV {METRIC_LABELS[k]}": (cv_m[k] if cv_m else np.nan) for k in SCORING})
+    out.update({f"Test {METRIC_LABELS[k]}": test_m[k] for k in SCORING})
+    return out
+
+pd.DataFrame([row("Baseline", 0.5, baseline_cv, test_rows["Baseline"]),
+              row("Tuned", 0.5, tuned_cv, test_rows["Tuned"]),
+              row("Tuned + threshold", threshold, None, test_rows["Tuned + threshold"])]
+             ).to_csv(RESULTS / f"{KEY}_metrics.csv", index=False)
+
+pd.DataFrame({"y_true": y_test.values, "y_score": score_tuned, "y_score_baseline": score_base,
+              "y_pred_default": (score_tuned >= 0.5).astype(int), "y_pred_thr": pred_thr}
+             ).to_csv(RESULTS / f"{KEY}_preds.csv", index=False)
+importance.to_csv(RESULTS / f"{KEY}_permutation_importance.csv", header=["roc_auc_drop"])
+json.dump({"best_params": {k: (None if v is None else v) for k, v in gs.best_params_.items()},
+           "threshold": threshold, "best_cv_roc_auc": gs.best_score_}, open(RESULTS / f"{KEY}_best.json", "w"), indent=2, default=str)
+joblib.dump(final, MODELS / f"{KEY}.joblib")
+print("Saved metrics, predictions, importance, best parameters and the fitted pipeline for", NAME)
+
+
+==============================================================================
+FILE: notebooks/08_model_comparison.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 08 – Model Comparison and Evaluation
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `results/*_metrics.csv`, `results/*_preds.csv`, `results/*_best.json`, `results/*_permutation_importance.csv` (Notebooks 05–07)  
+# **Outputs:** `results/all_models_results.csv`
+# 
+# **Contents**
+# 1. Results table – both experimental settings, CV and test
+# 2. Visual comparison
+# 3. ROC and precision–recall curves
+# 4. Confusion matrices
+# 5. Uncertainty: bootstrap confidence intervals and paired differences
+# 6. Business view: lift / gain and calibration
+# 7. Which features do the models rely on?
+# 8. Conclusion
+# 
+# No model is refitted here – this notebook only reads the saved results. Every number in it comes from the **same held-out test set** (1,409 customers).
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+from sklearn.metrics import (roc_curve, precision_recall_curve, confusion_matrix, ConfusionMatrixDisplay,
+                             roc_auc_score, average_precision_score, f1_score, recall_score, precision_score)
+from sklearn.calibration import calibration_curve
+
+# In[2]:
+
+MODELS_MAP = {"KNN": "knn", "Logistic Regression": "logistic_regression", "Random Forest": "random_forest"}
+results = pd.concat([pd.read_csv(RESULTS / f"{k}_metrics.csv") for k in MODELS_MAP.values()], ignore_index=True)
+preds = {n: pd.read_csv(RESULTS / f"{k}_preds.csv") for n, k in MODELS_MAP.items()}
+thr = {n: json.load(open(RESULTS / f"{k}_best.json"))["threshold"] for n, k in MODELS_MAP.items()}
+COLORS = {"KNN": "#4C72B0", "Logistic Regression": "#55A868", "Random Forest": "#C44E52"}
+
+# ## 1. Results – both experimental settings
+# * **Setting A – Baseline:** library-default hyper-parameters, threshold 0.5.
+# * **Setting B – Tuned:** `GridSearchCV` (ROC-AUC, 5-fold CV on the training set), threshold 0.5.
+# * **Tuned + threshold:** Setting B with the decision threshold chosen on out-of-fold training predictions.
+# 
+# Baseline and Tuned are reported with **both** cross-validation (train) and held-out test scores, so the two settings are compared like for like.
+
+# In[3]:
+
+metric_cols = [METRIC_LABELS[k] for k in SCORING]
+test_tab = results[["Model", "Setting", "Threshold"] + [f"Test {m}" for m in metric_cols]].copy()
+test_tab.columns = ["Model", "Setting", "Threshold"] + metric_cols
+cv_tab = results[results["Setting"] != "Tuned + threshold"][["Model", "Setting"] + [f"CV {m}" for m in metric_cols]].copy()
+cv_tab.columns = ["Model", "Setting"] + metric_cols
+print("Held-out TEST set"); display(test_tab.round(3).style.format(precision=3).background_gradient(subset=["F1", "ROC-AUC"], cmap="Greens"))
+print("5-fold cross-validation on the TRAINING set"); display(cv_tab.round(3).style.format(precision=3).background_gradient(subset=["F1", "ROC-AUC"], cmap="Greens"))
+results.to_csv(RESULTS / "all_models_results.csv", index=False)
+
+# In[4]:
+
+auc = results[results["Setting"].isin(["Baseline", "Tuned"])].pivot(index="Model", columns="Setting", values=["CV ROC-AUC", "Test ROC-AUC"])
+auc.columns = [f"{b} – {a.split()[0]}" for a, b in auc.columns]
+auc["Tuning gain (CV)"] = auc["Tuned – CV"] - auc["Baseline – CV"]
+auc["Tuning gain (Test)"] = auc["Tuned – Test"] - auc["Baseline – Test"]
+auc["CV → Test gap (tuned)"] = auc["Tuned – Test"] - auc["Tuned – CV"]
+auc.round(4)
+
+# **Reading the tables**
+# * **Tuning:** it matters for KNN (CV ROC-AUC 0.785 → 0.840, test 0.774 → 0.834) and Random Forest (0.825 → 0.847, test 0.824 → 0.844) because both overfit with defaults; Logistic Regression was already at its best with defaults (0.846 → 0.846). CV and test AUC agree within 0.006 for every tuned model, so the cross-validated estimates were reliable and the test set shows no sign of leakage or over-tuning.
+# * **Threshold:** at the default 0.5 the tuned models have high accuracy (0.80) but low recall (0.48–0.60). Moving the threshold (chosen on training data) raises recall to 0.71–0.77 and F1 from about 0.56–0.61 to 0.62–0.64, at the cost of accuracy (0.75–0.77) and precision (0.52–0.55). Accuracy alone is therefore misleading for this imbalanced problem (a model that always says “retained” scores 73.5%).
+# * **Ranking quality:** Logistic Regression (0.842) and Random Forest (0.844) are practically tied; KNN is lower (0.834).
+
+# ## 2. Visual comparison
+
+# In[5]:
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 4))
+t = test_tab[test_tab["Setting"] == "Tuned + threshold"].set_index("Model")[["Accuracy", "Precision", "Recall", "F1", "ROC-AUC", "PR-AUC"]]
+t.T.plot(kind="bar", ax=axes[0], rot=0, color=[COLORS[m] for m in t.index]); axes[0].set_ylim(0, 1); axes[0].set_title("Tuned + threshold – test metrics")
+axes[0].legend(fontsize=8, loc="lower right")
+b = test_tab.pivot(index="Model", columns="Setting", values="F1")[["Baseline", "Tuned", "Tuned + threshold"]]
+b.plot(kind="bar", ax=axes[1], rot=0, color=["#8172B2", "#CCB974", "#64B5CD"]); axes[1].set_ylim(0, 0.8); axes[1].set_title("Test F1 by experimental setting")
+for ax in axes: ax.set_xlabel("")
+plt.tight_layout(); plt.show()
+
+# ## 3. ROC and precision–recall curves (tuned models)
+# The PR curve matters more than the ROC curve for imbalanced data; the dotted line is the no-skill level (the churn rate).
+
+# In[6]:
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4.4))
+for name, p in preds.items():
+    fpr, tpr, _ = roc_curve(p["y_true"], p["y_score"]); axes[0].plot(fpr, tpr, color=COLORS[name], label=f"{name} (AUC={roc_auc_score(p['y_true'], p['y_score']):.3f})")
+    pr, rc, _ = precision_recall_curve(p["y_true"], p["y_score"]); axes[1].plot(rc, pr, color=COLORS[name], label=f"{name} (AP={average_precision_score(p['y_true'], p['y_score']):.3f})")
+axes[0].plot([0, 1], [0, 1], "k--"); axes[0].set_xlabel("False positive rate"); axes[0].set_ylabel("True positive rate"); axes[0].set_title("ROC curves"); axes[0].legend(loc="lower right", fontsize=8)
+base_rate = preds["KNN"]["y_true"].mean(); axes[1].axhline(base_rate, color="k", ls=":"); axes[1].set_xlabel("Recall"); axes[1].set_ylabel("Precision"); axes[1].set_title("Precision–recall curves"); axes[1].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+
+# ## 4. Confusion matrices (tuned models at their chosen thresholds, % of each true class)
+
+# In[7]:
+
+fig, axes = plt.subplots(1, 3, figsize=(12, 3.6))
+for ax, (name, p) in zip(axes, preds.items()):
+    ConfusionMatrixDisplay(confusion_matrix(p["y_true"], p["y_pred_thr"], normalize="true"), display_labels=["Retained", "Churned"]).plot(ax=ax, colorbar=False, cmap="Blues", values_format=".2f")
+    ax.set_title(f"{name} (threshold {thr[name]:.2f})")
+plt.tight_layout(); plt.show()
+cm = {n: confusion_matrix(p["y_true"], p["y_pred_thr"]).ravel() for n, p in preds.items()}
+pd.DataFrame(cm, index=["TN", "FP", "FN", "TP"]).T
+
+# ## 5. Uncertainty – bootstrap confidence intervals
+# With 1,409 test customers (373 churners) metric differences of about 0.01 are within sampling noise. 95% percentile bootstrap intervals (1,000 resamples of the test rows) show which differences are meaningful. The paired version resamples the *same* customers for both models.
+
+# In[8]:
+
+rows = []
+for name, p in preds.items():
+    y, s, t = p["y_true"].values, p["y_score"].values, thr[name]
+    fns = {"ROC-AUC": roc_auc_score, "PR-AUC": average_precision_score,
+           "Recall": lambda a, b: recall_score(a, (b >= t).astype(int)),
+           "Precision": lambda a, b: precision_score(a, (b >= t).astype(int), zero_division=0),
+           "F1": lambda a, b: f1_score(a, (b >= t).astype(int))}
+    for m, fn in fns.items():
+        lo, hi = bootstrap_ci(y, s, fn)
+        rows.append({"Model": name, "Metric": m, "Estimate": fn(y, s), "95% CI low": lo, "95% CI high": hi})
+ci = pd.DataFrame(rows)
+display(ci.pivot(index="Model", columns="Metric", values="Estimate").round(3))
+ci["95% CI"] = ci.apply(lambda r: f"[{r['95% CI low']:.3f}, {r['95% CI high']:.3f}]", axis=1)
+display(ci.pivot(index="Model", columns="Metric", values="95% CI"))
+
+# In[9]:
+
+def paired_diff(a, b, fn, n_boot=1000):
+    rng = np.random.RandomState(SEED); y = preds[a]["y_true"].values; sa, sb = preds[a]["y_score"].values, preds[b]["y_score"].values
+    d = []
+    for _ in range(n_boot):
+        i = rng.randint(0, len(y), len(y)); d.append(fn(y[i], sa[i], a) - fn(y[i], sb[i], b))
+    return np.mean(d), np.percentile(d, 2.5), np.percentile(d, 97.5)
+
+f_auc = lambda y, s, m: roc_auc_score(y, s)
+f_f1 = lambda y, s, m: f1_score(y, (s >= thr[m]).astype(int))
+rows = []
+for a, b in [("Random Forest", "Logistic Regression"), ("Random Forest", "KNN"), ("Logistic Regression", "KNN")]:
+    for lab, fn in [("ROC-AUC", f_auc), ("F1 (at chosen threshold)", f_f1)]:
+        mean, lo, hi = paired_diff(a, b, fn)
+        rows.append({"Difference": f"{a} − {b}", "Metric": lab, "Mean": mean, "95% CI low": lo, "95% CI high": hi,
+                     "Significant (CI excludes 0)": not (lo <= 0 <= hi)})
+paired = pd.DataFrame(rows).round(4); paired
+
+# **Reading the intervals:** with 373 churners in the test set every metric has an uncertainty of about ±0.02–0.04. The Random Forest has the highest point estimate on every metric, but its advantage over Logistic Regression is **not statistically significant** (paired ΔROC-AUC = +0.002, 95% CI [−0.004, 0.009]; ΔF1 = +0.017, CI [−0.001, 0.035]). Both Random Forest and Logistic Regression **are** significantly better than KNN in ROC-AUC (Δ ≈ 0.007–0.009, CIs exclude 0), while the F1 differences between all three are within noise.
+
+# ## 6. Business view – lift / gain and calibration
+# A retention team can only contact a limited share of customers. The gain curve shows what share of all churners is found when the top-scored customers are contacted first. The calibration curve checks whether a predicted probability of 0.3 really means about 30% churn (important if the scores are used as probabilities).
+
+# In[10]:
+
+fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4))
+tab = {}
+for name, p in preds.items():
+    d = p.sort_values("y_score", ascending=False).reset_index(drop=True)
+    gain = d["y_true"].cumsum() / d["y_true"].sum(); share = (np.arange(len(d)) + 1) / len(d)
+    axes[0].plot(share * 100, gain * 100, color=COLORS[name], label=name)
+    tab[name] = {f"top {q}% contacted → churners found (%)": round(100 * gain[int(len(d) * q / 100) - 1], 1) for q in (10, 20, 30)}
+axes[0].plot([0, 100], [0, 100], "k--", label="random"); axes[0].set_xlabel("% of customers contacted (highest risk first)"); axes[0].set_ylabel("% of all churners found")
+axes[0].set_title("Cumulative gain – test set"); axes[0].legend(fontsize=8)
+for name, p in preds.items():
+    frac, mean_pred = calibration_curve(p["y_true"], p["y_score"], n_bins=8, strategy="quantile")
+    axes[1].plot(mean_pred, frac, marker="o", color=COLORS[name], label=name)
+axes[1].plot([0, 1], [0, 1], "k--"); axes[1].set_xlabel("mean predicted probability"); axes[1].set_ylabel("observed churn rate"); axes[1].set_title("Calibration (8 quantile bins)"); axes[1].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+pd.DataFrame(tab).T
+
+# ## 7. Which features do the models rely on?
+# Permutation importance (drop in ROC-AUC when a feature is shuffled, measured on a training sample) in the same units for all three models.
+
+# In[11]:
+
+imp = pd.DataFrame({n: pd.read_csv(RESULTS / f"{k}_permutation_importance.csv", index_col=0)["roc_auc_drop"] for n, k in MODELS_MAP.items()})
+top = imp.loc[imp.max(axis=1).sort_values(ascending=False).head(10).index]
+fig, ax = plt.subplots(figsize=(6.5, 4.6))
+sns.heatmap(top, annot=True, fmt=".3f", cmap="Blues", ax=ax, cbar_kws={"label": "ROC-AUC drop"}); ax.set_title("Permutation importance – top features")
+plt.tight_layout(); plt.show()
+
+# ## 8. Conclusion
+# * **Best performance:** Random Forest (ROC-AUC 0.844, PR-AUC 0.658, F1 0.637 at its chosen threshold), but its lead over Logistic Regression is within sampling noise.
+# * **Recommended model:** **Logistic Regression** if the model must be explained to business users or auditors – equal ranking quality, the smallest overfitting gap (0.004), best-calibrated probabilities together with the forest (maximum calibration deviation ≈ 0.05), and readable coefficients. **Random Forest** is the better choice if the extra 0.017 F1 matters and explainability is secondary. KNN is not recommended: lowest ROC-AUC, most over-predicted probabilities (mean 0.30 vs 0.27 observed) and slow to score.
+# * **Business value:** contacting the 20% highest-risk customers finds about half of all churners (50.3% for Logistic Regression and Random Forest, 48.7% for KNN) and the top 30% finds about two thirds.
+# * **Operating point:** the right threshold depends on the cost of a retention offer versus the value of a retained customer; the F1-optimal thresholds used here (0.29–0.42) favour recall, which is sensible when an offer is cheap.
+# * **Caveats:** one split of 1,409 customers, a snapshot dataset with no time dimension (Notebook 04, section 7) and no cost data – see the limitations in the report.
+
+
+==============================================================================
+FILE: notebooks/09_ablation_experiments.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 09 – Ablation Experiments (feature engineering, class weights)
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `data/train.csv` (training data only), `models/*.joblib`  
+# **Outputs:** `results/ablation_feature_engineering.csv`, `results/ablation_class_weight.csv`
+# 
+# **Why this notebook?** Two design decisions need evidence rather than assumption:
+# 1. Did the **engineered features** (Notebook 03) actually help?
+# 2. Is **`class_weight="balanced"`** better than simply moving the decision threshold?
+# 
+# Both questions are answered with 5-fold cross-validation on the **training** set only – the test set is not used for design decisions. The tuned hyper-parameters are held fixed.
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+import joblib
+from sklearn.base import clone
+from sklearn.model_selection import cross_validate
+
+# In[2]:
+
+train, _ = load_split(DATA)
+X_train, y_train = train.drop(columns=TARGET), train[TARGET]
+cv = cv_splitter()
+KEYS = {"KNN": "knn", "Logistic Regression": "logistic_regression", "Random Forest": "random_forest"}
+tuned = {n: joblib.load(MODELS / f"{k}.joblib") for n, k in KEYS.items()}
+uses_scaler = {n: "sc" in m.named_steps["prep"].named_transformers_["num"].named_steps for n, m in tuned.items()}
+
+# ## 1. Feature engineering ablation
+# Same model, same hyper-parameters, same folds – with and without the six engineered features (`tenure_group`, `num_services`, `avg_monthly_spend`, `charge_diff`, `auto_pay`, `has_family`).
+
+# In[3]:
+
+rows, fold_auc = [], {}
+for name, model in tuned.items():
+    for label, use_fe in [("Original features only", False), ("Original + engineered", True)]:
+        num, cat = feature_lists(train, use_engineered=use_fe)
+        pipe = make_pipeline(clone(model.named_steps["clf"]), num, cat, scale=uses_scaler[name])
+        r = cross_validate(pipe, X_train, y_train, cv=cv, scoring=SCORING, n_jobs=-1)
+        rows.append({"Model": name, "Features": label, "n inputs": len(num) + len(cat), **{METRIC_LABELS[k]: np.mean(r[f"test_{k}"]) for k in SCORING}})
+        fold_auc[(name, use_fe)] = r["test_roc_auc"]
+fe = pd.DataFrame(rows)
+display(fe.round(4))
+d = pd.DataFrame({n: fold_auc[(n, True)] - fold_auc[(n, False)] for n in tuned}).agg(["mean", "std"]).T
+d.columns = ["Mean fold-wise ROC-AUC gain", "Std over 5 folds"]
+display(d.round(4))
+fe.to_csv(RESULTS / "ablation_feature_engineering.csv", index=False)
+
+# **Finding – honest:** the engineered features give **no meaningful improvement**. The mean fold-wise ROC-AUC change is +0.0016 (KNN), +0.0013 (Logistic Regression) and −0.0008 (Random Forest), each smaller than its standard deviation over the folds (≈ 0.002), so the differences are noise. Small gains in precision and PR-AUC for KNN and Logistic Regression are consistent in direction but tiny. This is expected: the new columns are mostly re-expressions of existing ones (Notebook 03), and a tuned model can already learn them from `tenure`, `MonthlyCharges` and `TotalCharges`. The features are kept because they are cheap, harmless and make the segments (`tenure_group`) easier to interpret, but the report should **not** claim that feature engineering improved the models.
+
+# ## 2. Class weights vs threshold (Logistic Regression and Random Forest)
+# `class_weight="balanced"` re-weights the loss so that minority-class mistakes cost more. KNN has no such option. The comparison below uses the default 0.5 threshold; in the main experiments imbalance is handled by moving the threshold instead (Notebooks 05–07).
+
+# In[4]:
+
+rows = []
+for name in ["Logistic Regression", "Random Forest"]:
+    for cw in [None, "balanced"]:
+        pipe = clone(tuned[name]).set_params(clf__class_weight=cw)
+        r = cross_validate(pipe, X_train, y_train, cv=cv, scoring=SCORING, n_jobs=-1)
+        rows.append({"Model": name, "class_weight": str(cw), **{METRIC_LABELS[k]: np.mean(r[f"test_{k}"]) for k in SCORING}})
+cw = pd.DataFrame(rows)
+display(cw.round(4))
+cw.to_csv(RESULTS / "ablation_class_weight.csv", index=False)
+
+# **Finding:** `class_weight="balanced"` leaves the ranking quality unchanged (ROC-AUC 0.846 vs 0.846 for Logistic Regression and 0.847 vs 0.847 for Random Forest, without vs with) – it only moves the operating point: recall rises from 0.53/0.48 to 0.80/0.79 while precision falls from 0.67/0.68 to 0.52, giving a better F1 at the default 0.5 threshold (0.63 vs 0.56–0.59). That is almost exactly what the threshold shift in Notebooks 06–07 achieves (F1 0.62–0.64 on the test set), without needing a model-specific option. Because KNN has no `class_weight`, the threshold is the only imbalance tool that treats all three models identically, which is why it is used in the main comparison.
+
+
+==============================================================================
+FILE: notebooks/10_fairness_audit.ipynb (code and notes as text)
+==============================================================================
+#!/usr/bin/env python
+# coding: utf-8
+
+# # CM2604 Machine Learning – Coursework Part 01
+# ## Telco Customer Churn Prediction
+# 
+# **Student:** Sanithi Dissanayake  |  **Module:** CM2604 Machine Learning (2522851/20250795)  |  **Academic year:** 2026/2027
+# 
+# # Notebook 10 – Fairness Audit and AI Ethics (Task 3)
+# 
+# **Project pipeline:** `01_eda` → `02_data_cleaning` → `03_feature_engineering` → `04_split_preprocessing_leakage` → `05_model_knn` → `06_model_logistic_regression` → `07_model_random_forest` → `08_model_comparison` → `09_ablation_experiments` → `10_fairness_audit`
+# 
+# Run the notebooks in this order.
+# 
+# **Inputs:** `data/train.csv`, `data/test.csv`, `results/*_preds.csv`, `results/*_best.json`, `models/*.joblib`  
+# **Outputs:** `results/fairness_audit.csv`, `results/fairness_gaps.csv`, `results/fairness_sensitivity.csv`
+# 
+# **Contents**
+# 1. What is audited and why
+# 2. Group-wise metrics at the chosen decision thresholds
+# 3. Fairness gaps with bootstrap confidence intervals
+# 4. Sensitivity: does removing `SeniorCitizen` change anything?
+# 5. Ethics strategies followed (Task 3a)
+# 6. Post-deployment strategy (Task 3b)
+
+# In[1]:
+
+import sys, json, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid")
+
+# Project folders (works whether Jupyter is started in the project root or in /notebooks)
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from churn_utils import *            # shared helpers: pipelines, metrics, thresholds, bootstrap (see churn_utils.py)
+
+PATHS = get_paths()
+DATA, RESULTS, MODELS = PATHS["DATA"], PATHS["RESULTS"], PATHS["MODELS"]
+import joblib
+from sklearn.base import clone
+from sklearn.model_selection import cross_val_predict
+from sklearn.metrics import confusion_matrix, roc_auc_score, f1_score, recall_score
+
+# In[2]:
+
+MODELS_MAP = {"KNN": "knn", "Logistic Regression": "logistic_regression", "Random Forest": "random_forest"}
+results = pd.concat([pd.read_csv(RESULTS / f"{k}_metrics.csv") for k in MODELS_MAP.values()], ignore_index=True)
+preds = {n: pd.read_csv(RESULTS / f"{k}_preds.csv") for n, k in MODELS_MAP.items()}
+thr = {n: json.load(open(RESULTS / f"{k}_best.json"))["threshold"] for n, k in MODELS_MAP.items()}
+COLORS = {"KNN": "#4C72B0", "Logistic Regression": "#55A868", "Random Forest": "#C44E52"}
+test = pd.read_csv(DATA / "test.csv")
+train, _ = load_split(DATA)
+assert len(test) == len(preds["KNN"]), "predictions and test rows must be in the same order"
+
+# ## 1. What is audited and why
+# * `gender` was **removed from every model's inputs** (the EDA showed no relationship with churn). It is kept in `test.csv` so the audit can still check whether the models treat men and women differently.
+# * `SeniorCitizen` is age-related and therefore sensitive. It **is** a model input (it is informative), so it is audited and a sensitivity test (section 4) shows what happens without it.
+# * Removing a sensitive column does **not** remove its proxies (e.g. `Partner`, `Dependents`, `tenure`), which is why outcomes are audited, not just inputs.
+# * Decisions are the **tuned model at its chosen threshold** (`y_pred_thr`), i.e. the rule that would actually be deployed. The group sizes are small (about 220 senior customers in the test set), so every gap is shown with a confidence interval.
+# 
+# Definitions: *predicted-positive rate* (demographic parity), *TPR / recall* (equal opportunity – churners correctly flagged), *FPR* (loyal customers wrongly flagged), together giving equalised odds.
+
+# In[3]:
+
+def group_stats(y, pred, score):
+    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
+    return {"n": len(y), "Actual churn rate": y.mean(), "Predicted churn rate": pred.mean(),
+            "Recall (TPR)": tp / max(tp + fn, 1), "FPR": fp / max(fp + tn, 1),
+            "Precision": tp / max(tp + fp, 1), "Accuracy": (tp + tn) / len(y),
+            "ROC-AUC": roc_auc_score(y, score) if len(set(y)) > 1 else np.nan}
+
+audit = []
+for name, p in preds.items():
+    for attr in ["gender", "SeniorCitizen"]:
+        for g in sorted(test[attr].unique()):
+            m = (test[attr] == g).values
+            audit.append({"Model": name, "Attribute": attr, "Group": g,
+                          **group_stats(p["y_true"].values[m], p["y_pred_thr"].values[m], p["y_score"].values[m])})
+audit = pd.DataFrame(audit)
+audit.round(3).to_csv(RESULTS / "fairness_audit.csv", index=False)
+audit.round(3)
+
+# In[4]:
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 6.5), sharey="row")
+for j, attr in enumerate(["gender", "SeniorCitizen"]):
+    for i, metric in enumerate(["Recall (TPR)", "FPR"]):
+        a = audit[audit["Attribute"] == attr].pivot(index="Model", columns="Group", values=metric)
+        a.plot(kind="bar", ax=axes[i, j], rot=0)
+        axes[i, j].set_title(f"{metric} by {attr}"); axes[i, j].set_xlabel(""); axes[i, j].set_ylabel(metric)
+        axes[i, j].set_ylim(0, 1.15 if i == 0 else 0.65); axes[i, j].legend(title=attr, fontsize=8, ncol=2, loc="upper left")
+plt.tight_layout(); plt.show()
+
+# ## 3. Fairness gaps with 95% bootstrap confidence intervals
+# Gap = second group − first group (Male − Female; Senior − non-senior). A confidence interval that contains 0 means the data cannot distinguish the gap from sampling noise.
+
+# In[5]:
+
+def gaps(y, pred, g_ref, g_other):
+    def rate(mask, kind):
+        yy, pp = y[mask], pred[mask]
+        if kind == "pos": return pp.mean()
+        if kind == "tpr": return pp[yy == 1].mean() if (yy == 1).any() else np.nan
+        return pp[yy == 0].mean() if (yy == 0).any() else np.nan
+    out = {}
+    for kind, lab in [("pos", "Predicted-positive rate gap"), ("tpr", "Recall (TPR) gap"), ("fpr", "FPR gap")]:
+        out[lab] = rate(g_other, kind) - rate(g_ref, kind)
+    pr_ref, pr_oth = rate(g_ref, "pos"), rate(g_other, "pos")
+    out["Disparate-impact ratio (min/max positive rate)"] = min(pr_ref, pr_oth) / max(pr_ref, pr_oth)
+    return out
+
+rng = np.random.RandomState(SEED)
+boot_idx = [rng.randint(0, len(test), len(test)) for _ in range(1000)]
+rows = []
+for name, p in preds.items():
+    y, pred = p["y_true"].values, p["y_pred_thr"].values
+    for attr in ["gender", "SeniorCitizen"]:
+        ref, oth = sorted(test[attr].unique())
+        col = test[attr].values
+        est = gaps(y, pred, col == ref, col == oth)
+        boots = pd.DataFrame([gaps(y[i], pred[i], col[i] == ref, col[i] == oth) for i in boot_idx])
+        for k, v in est.items():
+            lo, hi = np.nanpercentile(boots[k], [2.5, 97.5])
+            rows.append({"Model": name, "Attribute": f"{attr} ({oth} − {ref})", "Measure": k, "Estimate": v,
+                         "95% CI low": lo, "95% CI high": hi, "CI excludes 0": (not (lo <= 0 <= hi)) if "ratio" not in k else np.nan})
+gap_df = pd.DataFrame(rows).round(3)
+gap_df.to_csv(RESULTS / "fairness_gaps.csv", index=False)
+gap_df
+
+# **Findings**
+# * **Gender:** no evidence of unequal treatment. Gaps in predicted-positive rate (−0.007 to +0.007), recall (+0.017 to +0.049) and false-positive rate (+0.006 to +0.014) are all small and every 95% interval contains 0; disparate-impact ratios are 0.98–1.00. With about 700 customers per group this means gaps larger than roughly ±0.05–0.10 could be detected, smaller ones could not.
+# * **Senior citizens:** large, statistically clear gaps for all three models. Seniors are flagged 27–32 percentage points more often (disparate-impact ratio ≈ 0.51–0.55), and their **false-positive rate is about 0.38–0.47 vs 0.19–0.23** for non-seniors (FPR gap +0.19 to +0.24, intervals exclude 0): many loyal senior customers are wrongly flagged. Part of the higher flagging is legitimate – actual churn really is higher in this group (44.1% vs 23.3%) – and recall is also higher for seniors (0.81–0.92 vs 0.67–0.74), so the model errs on the side of flagging them. The senior group is small (222 test customers), so the intervals are wide.
+
+# ## 4. Sensitivity – refit without `SeniorCitizen`
+# Same hyper-parameters, same procedure (threshold chosen on out-of-fold *training* predictions); the only change is that `SeniorCitizen` is no longer an input. If the senior-group error gap stays, the disparity comes from correlated features (proxies) rather than from the column itself.
+
+# In[6]:
+
+rows = []
+Xtr, ytr = train.drop(columns=TARGET), train[TARGET]
+Xte, yte = test.drop(columns=TARGET), test[TARGET]
+cv = cv_splitter()
+senior = (test["SeniorCitizen"] == "Yes").values
+for name, key in MODELS_MAP.items():
+    final = joblib.load(MODELS / f"{key}.joblib")
+    scale = "sc" in final.named_steps["prep"].named_transformers_["num"].named_steps
+    for label, drop in [("With SeniorCitizen", ()), ("Without SeniorCitizen", ("SeniorCitizen",))]:
+        num, cat = feature_lists(train, drop=drop)
+        pipe = make_pipeline(clone(final.named_steps["clf"]), num, cat, scale=scale)
+        oof = cross_val_predict(pipe, Xtr, ytr, cv=cv, method="predict_proba", n_jobs=-1)[:, 1]
+        t = best_f1_threshold(ytr, oof)
+        pipe.fit(Xtr, ytr); s = pipe.predict_proba(Xte)[:, 1]; pred = (s >= t).astype(int)
+        g_s = group_stats(yte.values[senior], pred[senior], s[senior]); g_n = group_stats(yte.values[~senior], pred[~senior], s[~senior])
+        rows.append({"Model": name, "Inputs": label, "Test ROC-AUC": roc_auc_score(yte, s), "Test F1": f1_score(yte, pred),
+                     "Senior predicted rate": g_s["Predicted churn rate"], "Non-senior predicted rate": g_n["Predicted churn rate"],
+                     "Senior FPR": g_s["FPR"], "Non-senior FPR": g_n["FPR"], "FPR gap": g_s["FPR"] - g_n["FPR"],
+                     "Senior recall": g_s["Recall (TPR)"], "Non-senior recall": g_n["Recall (TPR)"]})
+sens = pd.DataFrame(rows).round(3)
+sens.to_csv(RESULTS / "fairness_sensitivity.csv", index=False)
+sens
+
+# **Finding:** removing `SeniorCitizen` as an input **does not remove the disparity**. The false-positive-rate gap stays at +0.18 to +0.23 (Logistic Regression +0.238 → +0.227, Random Forest +0.202 → +0.216, KNN +0.191 → +0.177) and the senior predicted-positive rate stays far above the non-senior rate, while ROC-AUC and F1 change by at most 0.01. Correlated features (higher monthly charges, fibre-optic internet, no partner, electronic-check payment) act as **proxies**. “Fairness through unawareness” therefore does not work here; the practical mitigation is the one chosen in the ethics plan below – only use the scores for low-stakes, beneficial actions (retention offers) and monitor group-wise error rates after deployment. Group-specific thresholds or re-weighting could reduce the gap but would reduce accuracy for one group and need a deliberate policy decision, so they are listed as future work, not applied here.
+
+# ## 5. Ethics strategies followed while building the models (Task 3a)
+# | Principle | What was done in this project |
+# |---|---|
+# | **Data minimisation & privacy** | `customerID` dropped (it identifies a person and has no predictive value); only fields needed for churn are used; no free-text, location or contact data. The dataset is a public sample dataset – a real deployment would need a lawful basis, purpose limitation and retention limits under data-protection law (for Sri Lanka, the Personal Data Protection Act No. 9 of 2022). |
+# | **Avoiding direct discrimination** | `gender` is not a model input (EDA showed no effect on churn). `SeniorCitizen` is kept because it is informative, but it is audited and a model without it is tested (section 4). |
+# | **Outcome (not only input) fairness** | Group-wise recall, false-positive rate and predicted-positive rate with bootstrap confidence intervals for gender and senior status (sections 2–3), because removing a column does not remove its proxies. |
+# | **Leakage-free, honest evaluation** | Preprocessing inside pipelines, test set used once, threshold and hyper-parameters chosen on training data only (Notebook 04). Over-optimistic metrics are an ethical problem too: they mislead the people who rely on the model. |
+# | **Imbalance handled transparently** | Stratified split, F1 / recall / PR-AUC next to accuracy, explicit threshold choice – accuracy alone would reward a model that never predicts churn. |
+# | **Transparency & explainability** | Logistic Regression coefficients, permutation importance for all three models, and a documented comparison (Notebook 08). |
+# | **Proportionate use** | Scores should only trigger low-stakes, beneficial actions (retention offers, a friendly call), never penalties such as price rises, service restrictions or refusing service. |
+# | **Known limitation** | The data is a snapshot with no time column, so out-of-time performance is untested (Notebook 04, section 7). |
+# 
+# ## 6. Post-deployment strategy (Task 3b)
+# 1. **Monitor performance:** track recall, precision, PR-AUC and calibration on recent, labelled outcomes (churn is observed within weeks or months, so labels arrive with a delay).
+# 2. **Monitor data drift:** compare the live feature distributions with the training data (Population Stability Index, KS test for `tenure`, `MonthlyCharges`; category shares for `Contract`, `InternetService`); alert above agreed thresholds (e.g. PSI > 0.2).
+# 3. **Recurring fairness audits:** repeat sections 2–3 each period and for every retrained version, with the same groups and confidence intervals; define a tolerance in advance and a rollback rule if it is breached.
+# 4. **Retraining policy:** retrain on a schedule and when drift or performance triggers fire; validate with a time-based split (train on past, test on later months) – this also fixes the snapshot limitation.
+# 5. **Human in the loop and recourse:** staff review high-impact cases; customers can opt out, ask why they were contacted and contest decisions; keep an audit log of scores, actions and model versions.
+# 6. **Measure real impact:** evaluate retention campaigns with a randomly held-out control group (A/B test) so that benefits are measured, not assumed, and offers are not wasted on customers who would have stayed.
+# 7. **Governance & documentation:** publish a model card (purpose, data, metrics with intervals, known limits, fairness results), name an owner, and review the model on a fixed schedule.
+# 8. **Security & privacy:** access control on scores, retention limits, and de-identification of the training data.
+
+

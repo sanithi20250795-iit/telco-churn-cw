@@ -1,0 +1,25 @@
+Model,Attribute,Measure,Estimate,95% CI low,95% CI high,CI excludes 0
+KNN,gender (Male − Female),Predicted-positive rate gap,0.001,-0.052,0.051,False
+KNN,gender (Male − Female),Recall (TPR) gap,0.029,-0.061,0.121,False
+KNN,gender (Male − Female),FPR gap,0.012,-0.041,0.059,False
+KNN,gender (Male − Female),Disparate-impact ratio (min/max positive rate),0.996,0.837,0.997,
+KNN,SeniorCitizen (Yes − No),Predicted-positive rate gap,0.267,0.198,0.334,True
+KNN,SeniorCitizen (Yes − No),Recall (TPR) gap,0.132,0.04,0.226,True
+KNN,SeniorCitizen (Yes − No),FPR gap,0.191,0.101,0.287,True
+KNN,SeniorCitizen (Yes − No),Disparate-impact ratio (min/max positive rate),0.53,0.46,0.612,
+Logistic Regression,gender (Male − Female),Predicted-positive rate gap,-0.007,-0.057,0.045,False
+Logistic Regression,gender (Male − Female),Recall (TPR) gap,0.017,-0.063,0.107,False
+Logistic Regression,gender (Male − Female),FPR gap,0.006,-0.048,0.055,False
+Logistic Regression,gender (Male − Female),Disparate-impact ratio (min/max positive rate),0.983,0.861,0.997,
+Logistic Regression,SeniorCitizen (Yes − No),Predicted-positive rate gap,0.324,0.252,0.39,True
+Logistic Regression,SeniorCitizen (Yes − No),Recall (TPR) gap,0.201,0.125,0.267,True
+Logistic Regression,SeniorCitizen (Yes − No),FPR gap,0.238,0.143,0.327,True
+Logistic Regression,SeniorCitizen (Yes − No),Disparate-impact ratio (min/max positive rate),0.514,0.459,0.584,
+Random Forest,gender (Male − Female),Predicted-positive rate gap,0.007,-0.043,0.059,False
+Random Forest,gender (Male − Female),Recall (TPR) gap,0.049,-0.034,0.131,False
+Random Forest,gender (Male − Female),FPR gap,0.014,-0.036,0.064,False
+Random Forest,gender (Male − Female),Disparate-impact ratio (min/max positive rate),0.982,0.848,0.998,
+Random Forest,SeniorCitizen (Yes − No),Predicted-positive rate gap,0.275,0.202,0.345,True
+Random Forest,SeniorCitizen (Yes − No),Recall (TPR) gap,0.118,0.031,0.201,True
+Random Forest,SeniorCitizen (Yes − No),FPR gap,0.202,0.112,0.294,True
+Random Forest,SeniorCitizen (Yes − No),Disparate-impact ratio (min/max positive rate),0.547,0.482,0.63,

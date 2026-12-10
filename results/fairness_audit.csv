@@ -1,0 +1,13 @@
+Model,Attribute,Group,n,Actual churn rate,Predicted churn rate,Recall (TPR),FPR,Precision,Accuracy,ROC-AUC
+KNN,gender,Female,687,0.281,0.342,0.694,0.204,0.57,0.767,0.835
+KNN,gender,Male,722,0.251,0.343,0.724,0.216,0.528,0.769,0.835
+KNN,SeniorCitizen,No,1187,0.233,0.301,0.674,0.188,0.521,0.78,0.836
+KNN,SeniorCitizen,Yes,222,0.441,0.568,0.806,0.379,0.627,0.703,0.774
+Logistic Regression,gender,Female,687,0.281,0.397,0.762,0.255,0.538,0.75,0.838
+Logistic Regression,gender,Male,722,0.251,0.391,0.779,0.261,0.5,0.749,0.846
+Logistic Regression,SeniorCitizen,No,1187,0.233,0.343,0.717,0.229,0.486,0.758,0.843
+Logistic Regression,SeniorCitizen,Yes,222,0.441,0.667,0.918,0.468,0.608,0.703,0.779
+Random Forest,gender,Female,687,0.281,0.373,0.746,0.227,0.562,0.766,0.845
+Random Forest,gender,Male,722,0.251,0.38,0.796,0.24,0.526,0.769,0.843
+Random Forest,SeniorCitizen,No,1187,0.233,0.333,0.739,0.21,0.516,0.778,0.846
+Random Forest,SeniorCitizen,Yes,222,0.441,0.608,0.857,0.411,0.622,0.707,0.786

@@ -1,0 +1,8 @@
+{
+  "best_params": {
+    "clf__max_depth": 7,
+    "clf__min_samples_leaf": 10
+  },
+  "threshold": 0.3107373970994266,
+  "best_cv_roc_auc": 0.8474866754773631
+}

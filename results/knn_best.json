@@ -1,0 +1,9 @@
+{
+  "best_params": {
+    "clf__n_neighbors": 101,
+    "clf__p": 1,
+    "clf__weights": "uniform"
+  },
+  "threshold": 0.4158415841584158,
+  "best_cv_roc_auc": 0.8398368426955823
+}

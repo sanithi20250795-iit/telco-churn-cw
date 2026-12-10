@@ -1,0 +1,7 @@
+Model,Inputs,Test ROC-AUC,Test F1,Senior predicted rate,Non-senior predicted rate,Senior FPR,Non-senior FPR,FPR gap,Senior recall,Non-senior recall
+KNN,With SeniorCitizen,0.834,0.618,0.568,0.301,0.379,0.188,0.191,0.806,0.674
+KNN,Without SeniorCitizen,0.832,0.608,0.518,0.27,0.339,0.161,0.177,0.745,0.627
+Logistic Regression,With SeniorCitizen,0.842,0.62,0.667,0.343,0.468,0.229,0.238,0.918,0.717
+Logistic Regression,Without SeniorCitizen,0.841,0.614,0.572,0.299,0.411,0.184,0.227,0.776,0.678
+Random Forest,With SeniorCitizen,0.844,0.637,0.608,0.333,0.411,0.21,0.202,0.857,0.739
+Random Forest,Without SeniorCitizen,0.844,0.63,0.599,0.314,0.411,0.195,0.216,0.837,0.707

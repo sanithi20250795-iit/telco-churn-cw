@@ -1,0 +1,49 @@
+,coefficient
+Contract_Two year,-1.1819549807827334
+PhoneService_Yes,-0.8901531038961417
+tenure,-0.782548429332436
+Contract_One year,-0.5484373941370677
+OnlineSecurity_Yes,-0.48137269354025014
+TechSupport_Yes,-0.4403559951217522
+tenure_group_13-24,-0.38055743805022607
+tenure_group_25-48,-0.28698415533695315
+OnlineBackup_Yes,-0.21985621409298448
+Dependents_Yes,-0.18451130016396944
+MultipleLines_No,-0.16780484364146656
+auto_pay_Yes,-0.11258260024202264
+num_services,-0.0903924808378306
+DeviceProtection_Yes,-0.08162679789664334
+InternetService_DSL,-0.0303285521686043
+PaymentMethod_Mailed check,-0.006801040069782647
+DeviceProtection_No internet service,0.0
+DeviceProtection_No,0.0
+TechSupport_No,0.0
+InternetService_No,0.0
+OnlineBackup_No,0.0
+OnlineBackup_No internet service,0.0
+OnlineSecurity_No internet service,0.0
+OnlineSecurity_No,0.0
+StreamingTV_No,0.0
+StreamingTV_No internet service,0.0
+InternetService_Fiber optic,0.0
+Partner_Yes,0.0
+MultipleLines_No phone service,0.0
+MultipleLines_Yes,0.0
+TotalCharges,0.0
+charge_diff,0.0
+tenure_group_49-72,0.0
+tenure_group_0-12,0.0
+PaymentMethod_Bank transfer (automatic),0.0
+StreamingMovies_No,0.0
+TechSupport_No internet service,0.0
+StreamingTV_Yes,0.0
+StreamingMovies_Yes,0.0
+StreamingMovies_No internet service,0.0
+has_family_Yes,0.0
+PaymentMethod_Credit card (automatic),0.0
+Contract_Month-to-month,0.09552542201121868
+SeniorCitizen_Yes,0.10328951635935242
+avg_monthly_spend,0.21253932989428226
+PaymentMethod_Electronic check,0.2547695440112686
+PaperlessBilling_Yes,0.30590650912923023
+MonthlyCharges,0.8059441682112205
