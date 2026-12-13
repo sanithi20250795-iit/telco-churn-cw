@@ -1,0 +1,49 @@
+,importance
+cat__Contract_Month-to-month,0.1303691738788699
+num__tenure,0.11691657098255534
+num__TotalCharges,0.07115141132455079
+cat__TechSupport_No,0.06650492370391664
+cat__OnlineSecurity_No,0.060644500212734605
+cat__InternetService_Fiber optic,0.0585103736401339
+cat__tenure_group_0-12,0.054533668427748365
+cat__PaymentMethod_Electronic check,0.04999160316427511
+num__MonthlyCharges,0.04609439648290299
+num__avg_monthly_spend,0.04200231786379631
+cat__Contract_Two year,0.032621597281232644
+cat__tenure_group_49-72,0.022013118593616036
+cat__InternetService_DSL,0.021908437412424556
+num__charge_diff,0.01931759113558381
+cat__Contract_One year,0.016168814484405433
+cat__OnlineBackup_No,0.014938942441657927
+cat__OnlineSecurity_Yes,0.014484078105673492
+cat__StreamingTV_No internet service,0.01193071885100176
+cat__auto_pay_Yes,0.011060151429332941
+cat__DeviceProtection_No internet service,0.010278470108719916
+num__num_services,0.009810962134652051
+cat__DeviceProtection_No,0.009279817865116861
+cat__TechSupport_Yes,0.009106427882173706
+cat__PaperlessBilling_Yes,0.008922313784225441
+cat__TechSupport_No internet service,0.007761822576483651
+cat__StreamingMovies_No internet service,0.00671421125532618
+cat__InternetService_No,0.00654910684409775
+cat__MultipleLines_Yes,0.0057043002557391025
+cat__OnlineBackup_No internet service,0.005176238084405152
+cat__OnlineSecurity_No internet service,0.005095702516801458
+cat__tenure_group_25-48,0.004440232552245029
+cat__OnlineBackup_Yes,0.004250737955242049
+cat__has_family_Yes,0.003981311036535815
+cat__MultipleLines_No,0.003779109506371392
+cat__StreamingTV_No,0.0037601212448043573
+cat__SeniorCitizen_Yes,0.0036732659277607183
+cat__StreamingTV_Yes,0.003546373768166013
+cat__StreamingMovies_Yes,0.0034863108260091303
+cat__StreamingMovies_No,0.003257999426365839
+cat__Partner_Yes,0.0031165798034738044
+cat__tenure_group_13-24,0.003115024289338793
+cat__Dependents_Yes,0.0027623303714539482
+cat__PaymentMethod_Credit card (automatic),0.0024391541902279213
+cat__PaymentMethod_Mailed check,0.002148462165823838
+cat__PaymentMethod_Bank transfer (automatic),0.0020828938664178803
+cat__DeviceProtection_Yes,0.0020349589018125785
+cat__PhoneService_Yes,0.0013996003649412662
+cat__MultipleLines_No phone service,0.0011637710788558497

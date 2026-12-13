@@ -1,6 +1,6 @@
 """Shared helpers for the CM2604 Telco churn project.
 
-Everything that is *fitted from data* (imputer, scaler, encoder, classifier, threshold)
+Everything that is *fitted from data* (imputer, scaler, encoder and classifier)
 is created here as part of an sklearn Pipeline, so it is always fitted on training rows only.
 """
 from pathlib import Path
@@ -12,7 +12,7 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.metrics import (accuracy_score, average_precision_score, f1_score, precision_score,
-                             recall_score, roc_auc_score, precision_recall_curve)
+                             recall_score, roc_auc_score)
 
 SEED = 42
 TARGET = "Churn"
@@ -77,26 +77,6 @@ def metric_dict(y_true, score, threshold=0.5):
     return {"accuracy": accuracy_score(y_true, pred), "precision": precision_score(y_true, pred, zero_division=0),
             "recall": recall_score(y_true, pred), "f1": f1_score(y_true, pred),
             "roc_auc": roc_auc_score(y_true, score), "pr_auc": average_precision_score(y_true, score)}
-
-
-def best_f1_threshold(y_true, score):
-    """Threshold that maximises F1. Call it ONLY with out-of-fold training predictions, never with test data."""
-    p, r, t = precision_recall_curve(y_true, score)
-    f1 = 2 * p[:-1] * r[:-1] / np.clip(p[:-1] + r[:-1], 1e-12, None)
-    return float(t[np.nanargmax(f1)])
-
-
-def bootstrap_ci(y_true, score, fn, n=1000, seed=SEED, alpha=0.05):
-    """Percentile bootstrap CI of fn(y_true, score) over test rows."""
-    rng = np.random.RandomState(seed)
-    y_true, score = np.asarray(y_true), np.asarray(score)
-    vals = []
-    for _ in range(n):
-        i = rng.randint(0, len(y_true), len(y_true))
-        if y_true[i].min() == y_true[i].max():
-            continue
-        vals.append(fn(y_true[i], score[i]))
-    return np.percentile(vals, [100 * alpha / 2, 100 * (1 - alpha / 2)])
 
 
 def cv_means(res, prefix="test_"):
